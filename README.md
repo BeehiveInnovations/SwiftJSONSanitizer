@@ -1,48 +1,78 @@
 # SwiftJSONSanitizer
 
-SwiftJSONSanitizer is a Swift library that sanitizes and formats potentially malformed JSON strings. It's designed to handle common JSON formatting issues, such as missing closing brackets or braces, making it a robust solution for cleaning up and prettifying JSON data.
+`SwiftJSONSanitizer` repairs and formats malformed JSON strings and UTF-8 `Data` before you pass them to `JSONDecoder` or `JSONSerialization`.
 
-Regrettably, even code deployed in production environments can occasionally generate malformed JSON. Swift's built-in JSONDecoder lacks the ability to process such erroneous JSON, including issues as minor as an extra brace or a missing bracket. To address this, `SwiftJSONSanitizer` serves as an effective intermediary. It sanitizes JSON text by correcting these errors before the data is processed by JSONDecoder, providing a reliable failover mechanism.
+Production APIs, proxies, log streams, and language models sometimes return JSON that is truncated, wrapped in extra text, or slightly out of spec. Because `JSONDecoder` rejects the entire payload on a single syntax error, you can decode valid responses normally and fall back to `SwiftJSONSanitizer` only when decoding fails.
 
-It's recommended to first attempt decoding with the standard JSONDecoder, and if that fails, sanitize a minified version of the string using this library before trying again. This approach ensures that you're only using the sanitizer when necessary, maintaining optimal performance for well-formed JSON.
+## Benefits
 
-## Features
+- **Recovers common broken payloads** so `JSONDecoder` can still parse usable fields instead of failing the whole response.
+- **Fast byte-level processing** over UTF-8 with SIMD string scanning, zero external dependencies, and direct `Data`-to-`Data` sanitization that avoids intermediate `String` copies.
+- **Flexible output formatting** with built-in `.prettyPrint`, `.minify`, and custom indentation, line-break, and separator options.
+- **Thread-safe by construction** with stateless static entry points and `Sendable` options for Swift 6 concurrency.
 
-- Sanitizes malformed JSON by adding missing closing brackets and braces
-- Formats JSON with customizable indentation and line breaks
-- Supports both pretty-printing and minification of JSON
-- Handles nested structures and complex JSON hierarchies
-- Efficient string building for improved performance
-- Seamless integration with Swift's JSONDecoder for robust JSON parsing
+## Malformed JSON Handled
+
+| Category | Example Input | Sanitized Output (`.minify`) |
+|---|---|---|
+| Truncated structures and keys | `{"a": [1, 2, "next` | `{"a":[1,2,"next"]}` |
+| Truncated object members | `{"a": 1, "b":` or `{"a": 1, "b"` | `{"a":1,"b":null}` |
+| Missing opening or extra closing delimiters | `"key": {"ok": true}}}` | `{"key":{"ok":true}}` |
+| Mismatched brackets and braces | `{"key": [1, 2, 3}` | `{"key":[1,2,3]}` |
+| Trailing, duplicate, or missing commas | `{"a": 1 "b": [2,,3,]}` | `{"a":1,"b":[2,3]}` |
+| Missing values after colons | `{"a": , "b": }` | `{"a":null,"b":null}` |
+| Unescaped control characters in strings | Raw newline, tab, or NUL inside `"..."` | Escaped as `\n`, `\t`, `\u0000` |
+| Invalid string escapes | `"C:\Users\data"`, `"\uZZZZ"`, lone `"\uD800"` | `"C:\\Users\\data"`, `"\\uZZZZ"`, `"\\uD800"` |
+| Single-quoted strings and unquoted keys | `{'a': 'it\'s', count: 1}` | `{"a":"it's","count":1}` |
+| Case-insensitive literals and bogus values | `{"ok": TRUE, "body": <html>404</html>}` | `{"ok":true,"body":null}` |
+| Non-standard numbers | `.5`, `5.`, `+5`, `007`, `1e+`, `NaN`, `-Infinity` | `0.5`, `5`, `5`, `7`, `1`, `null`, `null` |
+| JavaScript / JSONC comments | `// line` and `/* block */` comments | Stripped outside strings |
+| Wrapper prefixes and trailing text | Markdown fences, `)]}',` XSSI prefixes, JSONP, trailing HTML/warnings | Inner JSON object or array only |
+| Leading UTF-8 BOM and NBSP | `\u{FEFF}` BOM and `\u{00A0}` whitespace outside strings | Ignored |
+
+**Scope and limits:** `SwiftJSONSanitizer` targets JSON objects and arrays (`{...}` and `[...]`). Unknown unquoted values (such as HTML error bodies or `NaN`/`Infinity`) are replaced with `null` so surrounding fields remain decodable. The `Data` APIs validate UTF-8 strictly and return `nil` when the input is not valid UTF-8.
+
+## Requirements
+
+- Swift 6.0+
+- macOS 10.15+, iOS 13+, tvOS 12+, watchOS 9+
+- No external dependencies
 
 ## Installation
 
-### Swift Package Manager
-
-Add the following to your `Package.swift` file:
+Add `SwiftJSONSanitizer` to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/BeehiveInnovations/SwiftJSONSanitizer.git", from: "1.0.0")
+  .package(url: "https://github.com/BeehiveInnovations/SwiftJSONSanitizer.git", from: "1.3.1")
 ]
+```
+
+Then add the library product to your target:
+
+```swift
+.target(
+  name: "YourTarget",
+  dependencies: [
+    .product(name: "SwiftJSONSanitizerDynamic", package: "SwiftJSONSanitizer")
+  ]
+)
 ```
 
 ## Usage
 
-### Basic Usage
+### Basic Pretty-Printing
 
 ```swift
 import SwiftJSONSanitizer
 
-let malformedJSON = """
-{"name": "John", "age": 30, "city": "New York"
-"""
-
+let malformedJSON = #"{"name": "John", "age": 30, "city": "New York""#
 let sanitizedJSON = SwiftJSONSanitizer.sanitize(malformedJSON)
 print(sanitizedJSON)
 ```
 
 Output:
+
 ```json
 {
   "name": "John",
@@ -54,95 +84,55 @@ Output:
 ### Minification
 
 ```swift
-let prettyJSON = """
-{
-  "users": [
-    {
-      "name": "Alice",
-      "age": 28
-    },
-    {
-      "name": "Bob",
-      "age": 32
-    }
-  ]
-}
-"""
-
-let minifiedJSON = SwiftJSONSanitizer.sanitize(prettyJSON, options: .minify)
-print(minifiedJSON)
-```
-
-Output:
-```json
-{"users":[{"name":"Alice","age":28},{"name":"Bob","age":32}]}
+let minified = SwiftJSONSanitizer.sanitize(prettyJSON, options: .minify)
 ```
 
 ### Custom Formatting
 
 ```swift
-let customOptions = SwiftJSONSanitizer.Options(indentChar: "    ", newLineChar: "\n", valueSeparationChar: " ")
-let customFormattedJSON = SwiftJSONSanitizer.sanitize(malformedJSON, options: customOptions)
-print(customFormattedJSON)
+let customOptions = SwiftJSONSanitizer.Options(
+  indentChar: "    ",
+  newLineChar: "\n",
+  valueSeparationChar: " "
+)
+let formatted = SwiftJSONSanitizer.sanitize(malformedJSON, options: customOptions)
 ```
 
-Output:
-```json
-{
-    "name": "John",
-    "age": 30,
-    "city": "New York"
-}
-```
+### Failover with `JSONDecoder`
 
-### Integration with JSONDecoder
-
-Here's an example of how to use SwiftJSONSanitizer in conjunction with JSONDecoder as a failover:
+Try decoding the original `Data` directly first, and sanitize only on failure. Using `sanitizeData(_:options:)` avoids converting `Data` to `String` and back:
 
 ```swift
 import Foundation
 import SwiftJSONSanitizer
 
 struct User: Codable {
-    let name: String
-    let age: Int
-    let city: String
+  let name: String
+  let age: Int
+  let city: String
 }
 
-func decodeUser(from jsonString: String) throws -> User? {
-    let decoder = JSONDecoder()
-    
-    do {
-        // First, try to decode the original JSON string
-        let data = jsonString.data(using: .utf8)!
-        return try decoder.decode(User.self, from: data)
-    } catch {
-        // If decoding fails, sanitize the JSON and try again
-        let sanitizedJSON = SwiftJSONSanitizer.sanitize(jsonString, options: .minify)
-        let sanitizedData = sanitizedJSON.data(using: .utf8)!
-        return try? decoder.decode(User.self, from: sanitizedData)
+func decodeUser(from data: Data) throws -> User {
+  let decoder = JSONDecoder()
+
+  do {
+    return try decoder.decode(User.self, from: data)
+  }
+  catch {
+    guard let sanitizedData = SwiftJSONSanitizer.sanitizeData(data, options: .minify) else {
+      throw error
     }
-}
-
-// Usage
-let malformedJSON = """
-{"name": "John", "age": 30, "city": "New York"
-"""
-
-do {
-    let user = try decodeUser(from: malformedJSON)
-    print("Decoded user: \(user)")
-} catch {
-    print("Failed to decode user: \(error)")
+    return try decoder.decode(User.self, from: sanitizedData)
+  }
 }
 ```
 
-This approach first attempts to decode the original JSON string. If that fails, it sanitizes the JSON using SwiftJSONSanitizer and attempts to decode again, providing a more robust JSON parsing solution.
+If you need a `String` from UTF-8 `Data`, call `SwiftJSONSanitizer.sanitize(data, options: .prettyPrint)` (returns `nil` if the input is not valid UTF-8).
 
 ## Contributing
 
-Contributions are welcome! Please feel free to submit a Pull Request.
+Contributions and pull requests are welcome.
 
 ## License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+This project is licensed under the MIT License. See [LICENSE](LICENSE) for details.

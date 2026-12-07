@@ -703,9 +703,12 @@ final class SwiftJSONSanitizerTests: XCTestCase {
       }
     }
 
-    // Unterminated key ending with a trailing backslash at EOF.
+    // Unterminated key ending with a trailing backslash at EOF completes with `: null`.
     let unterminatedKey = #"{"abc\"#
-    XCTAssertEqual(SwiftJSONSanitizer.sanitize(unterminatedKey, options: .minify), #"{"abc\\"}"#)
+    let sanitizedUnterminatedKey = SwiftJSONSanitizer.sanitize(unterminatedKey, options: .minify)
+    XCTAssertEqual(sanitizedUnterminatedKey, #"{"abc\\":null}"#)
+    let unterminatedDict = try jsonObject(from: sanitizedUnterminatedKey, as: [String: Any].self)
+    XCTAssertTrue(unterminatedDict["abc\\"] is NSNull)
   }
 
   func testUnicodeComplexScriptsAndZWJEmojiPreserved() throws {
@@ -920,10 +923,392 @@ final class SwiftJSONSanitizerTests: XCTestCase {
     XCTAssertEqual(SwiftJSONSanitizer.sanitize("{\"a\":nul", options: .minify), "{\"a\":null}")
 
     // Ignored array value skips internal commas before non-values, then resumes on literals and numbers.
-    XCTAssertEqual(
-      SwiftJSONSanitizer.sanitize("{\"items\":[<html>a, notAValue</html>,FALSE,<html>b</html>,NULL,<html>c</html>,-5,<html>d</html>,.5]}", options: .minify),
-      "{\"items\":[null,false,null,null,null,-5,null,.5]}"
+    let sanitizedIgnoredArray = SwiftJSONSanitizer.sanitize(
+      "{\"items\":[<html>a, notAValue</html>,FALSE,<html>b</html>,NULL,<html>c</html>,-5,<html>d</html>,.5]}",
+      options: .minify
     )
+    XCTAssertEqual(sanitizedIgnoredArray, "{\"items\":[null,false,null,null,null,-5,null,0.5]}")
+    XCTAssertNoThrow(try jsonObject(from: sanitizedIgnoredArray, as: [String: Any].self))
+  }
+
+  // MARK: - Real-World Malformed JSON Sanity Tests
+
+  func testTruncatedObjectMembersAndTrailingCommas() throws {
+    let cases: [(input: String, expected: String)] = [
+      (#"{"a": 1, "next_k"#, #"{"a":1,"next_k":null}"#),
+      (#"{"a": 1, "next""#, #"{"a":1,"next":null}"#),
+      (#"{"a": 1, "next":"#, #"{"a":1,"next":null}"#),
+      (#"[{"a": 1, "b"}, {"c": 2}]"#, #"[{"a":1,"b":null},{"c":2}]"#),
+      (#"{"a": 1, "b", "c": 2}"#, #"{"a":1,"b":null,"c":2}"#),
+      (#"{"a": 1,}"#, #"{"a":1}"#),
+      (#"{"a": 1,"#, #"{"a":1}"#),
+      ("[1, 2,", "[1,2]"),
+      (#"{"a": 1, "b": foo, }"#, #"{"a":1,"b":null}"#),
+      (#"{"a": 1, "b": foo"#, #"{"a":1,"b":null}"#)
+    ]
+
+    for testCase in cases {
+      let sanitized = SwiftJSONSanitizer.sanitize(testCase.input, options: .minify)
+      XCTAssertEqual(sanitized, testCase.expected, "Input: \(testCase.input)")
+      _ = try jsonObject(from: sanitized)
+    }
+
+    // Pretty-printed truncated key includes value separator before `null`.
+    let prettyTruncated = SwiftJSONSanitizer.sanitize(#"{"a": 1, "b"#, options: .prettyPrint)
+    XCTAssertEqual(prettyTruncated, "{\n  \"a\": 1,\n  \"b\": null\n}")
+    _ = try jsonObject(from: prettyTruncated)
+  }
+
+  func testMissingValuesAndMissingCommas() throws {
+    let cases: [(input: String, expected: String)] = [
+      (#"{"a": , "b": 1}"#, #"{"a":null,"b":1}"#),
+      (#"{"a": }"#, #"{"a":null}"#),
+      (#"[{"a": ]"#, #"[{"a":null}]"#),
+      (#"{"a": 1 "b": 2}"#, #"{"a":1,"b":2}"#),
+      (#"{"a": "x" "b": "y"}"#, #"{"a":"x","b":"y"}"#),
+      (#"{"a": {"x": 1} "b": 2}"#, #"{"a":{"x":1},"b":2}"#),
+      (#"{"a": true "b": false}"#, #"{"a":true,"b":false}"#),
+      (#"[{"a":1} {"b":2}]"#, #"[{"a":1},{"b":2}]"#),
+      ("[[1] [2]]", "[[1],[2]]"),
+      ("[1 2 3]", "[1,2,3]"),
+      (#"["a" 1 true false null]"#, #"["a",1,true,false,null]"#),
+      ("[1,,2]", "[1,2]"),
+      ("[,1,2]", "[1,2]"),
+      (#"{"a":1,,"b":2}"#, #"{"a":1,"b":2}"#)
+    ]
+
+    for testCase in cases {
+      let sanitized = SwiftJSONSanitizer.sanitize(testCase.input, options: .minify)
+      XCTAssertEqual(sanitized, testCase.expected, "Input: \(testCase.input)")
+      _ = try jsonObject(from: sanitized)
+    }
+  }
+
+  func testUnescapedControlCharactersAndInvalidStringEscapes() throws {
+    // Raw control characters inside strings are escaped to valid RFC 8259 sequences.
+    let rawControls = "{\"msg\":\"a\nb\rc\td\u{0008}e\u{000C}f\0g\u{001B}h\"}"
+    let sanitizedControls = SwiftJSONSanitizer.sanitize(rawControls, options: .minify)
+    XCTAssertEqual(sanitizedControls, #"{"msg":"a\nb\rc\td\be\ff\u0000g\u001bh"}"#)
+    let controlsDict = try jsonObject(from: sanitizedControls, as: [String: Any].self)
+    XCTAssertEqual(controlsDict["msg"] as? String, "a\nb\rc\td\u{0008}e\u{000C}f\0g\u{001B}h")
+
+    // Invalid backslash escapes, broken \uXXXX escapes, and lone surrogates are escaped;
+    // valid \uXXXX escapes and valid UTF-16 surrogate pairs are preserved.
+    let escapeCases: [(input: String, expectedOutput: String, expectedDecoded: String)] = [
+      (#"{"s":"C:\Users\data"}"#, #"{"s":"C:\\Users\\data"}"#, #"C:\Users\data"#),
+      (#"{"s":"it\'s ok"}"#, #"{"s":"it\\'s ok"}"#, #"it\'s ok"#),
+      (#"{"s":"\u12"}"#, #"{"s":"\\u12"}"#, #"\u12"#),
+      (#"{"s":"\uZZZZ"}"#, #"{"s":"\\uZZZZ"}"#, #"\uZZZZ"#),
+      (#"{"s":"\uD800"}"#, #"{"s":"\\uD800"}"#, #"\uD800"#),
+      (#"{"s":"\uDC00"}"#, #"{"s":"\\uDC00"}"#, #"\uDC00"#),
+      (#"{"s":"\uD800\u0041"}"#, #"{"s":"\\uD800\u0041"}"#, #"\uD800A"#),
+      (#"{"s":"\u0041\uD83D\uDE00"}"#, #"{"s":"\u0041\uD83D\uDE00"}"#, "A😀"),
+      ("{\"s\":\"a\\\nb\"}", #"{"s":"a\\\nb"}"#, "a\\\nb")
+    ]
+
+    for testCase in escapeCases {
+      let sanitized = SwiftJSONSanitizer.sanitize(testCase.input, options: .minify)
+      XCTAssertEqual(sanitized, testCase.expectedOutput, "Input: \(testCase.input)")
+      let dict = try jsonObject(from: sanitized, as: [String: Any].self)
+      XCTAssertEqual(dict["s"] as? String, testCase.expectedDecoded, "Decoded mismatch for \(testCase.input)")
+    }
+
+    // Exercise raw control bytes across every 16-byte SIMD chunk alignment (0...20).
+    for padLen in 0...20 {
+      let pad = String(repeating: "x", count: padLen)
+      let input = "{\"k\":\"\(pad)\n\(pad)\"}"
+      let sanitized = SwiftJSONSanitizer.sanitize(input, options: .minify)
+      let dict = try jsonObject(from: sanitized, as: [String: Any].self)
+      XCTAssertEqual(dict["k"] as? String, "\(pad)\n\(pad)", "Control escape failed at padLen=\(padLen)")
+    }
+  }
+
+  func testMalformedAndNonStandardNumbers() throws {
+    let cases: [(input: String, expected: String)] = [
+      (#"{"n": .5}"#, #"{"n":0.5}"#),
+      (#"{"n": -.5}"#, #"{"n":-0.5}"#),
+      (#"{"n": 5.}"#, #"{"n":5}"#),
+      (#"{"n": +5}"#, #"{"n":5}"#),
+      (#"{"n": +.5}"#, #"{"n":0.5}"#),
+      (#"{"n": 007}"#, #"{"n":7}"#),
+      (#"{"n": -007}"#, #"{"n":-7}"#),
+      (#"{"n": 00.5}"#, #"{"n":0.5}"#),
+      (#"{"n": 000}"#, #"{"n":0}"#),
+      (#"{"n": -"#, #"{"n":null}"#),
+      (#"{"n": .}"#, #"{"n":null}"#),
+      (#"{"n": -.}"#, #"{"n":null}"#),
+      (#"{"n": 12."#, #"{"n":12}"#),
+      (#"{"n": 1e"#, #"{"n":1}"#),
+      (#"{"n": 1e+"#, #"{"n":1}"#),
+      (#"{"n": 1e-"#, #"{"n":1}"#),
+      (#"{"n": .5e+2}"#, #"{"n":0.5e+2}"#),
+      (#"{"n": NaN}"#, #"{"n":null}"#),
+      (#"{"n": Infinity}"#, #"{"n":null}"#),
+      (#"{"n": -Infinity}"#, #"{"n":null}"#),
+      (#"{"n": +Infinity}"#, #"{"n":null}"#),
+      ("[.5, 5., +5, 007, 1e+, NaN, -Infinity]", "[0.5,5,5,7,1,null,null]"),
+      ("[NaN, Infinity, -Infinity, +Infinity]", "[null,null,null,null]"),
+      ("[None, None, True, False]", "[null,null,true,false]"),
+      (#"{"n": 12abc, "b": 1}"#, #"{"n":12,"b":1}"#),
+      (#"{"n": 12 34}"#, #"{"n":12}"#)
+    ]
+
+    for testCase in cases {
+      let sanitized = SwiftJSONSanitizer.sanitize(testCase.input, options: .minify)
+      XCTAssertEqual(sanitized, testCase.expected, "Input: \(testCase.input)")
+      _ = try jsonObject(from: sanitized)
+    }
+  }
+
+  func testLiteralWordBoundariesAndStaleValueState() throws {
+    let cases: [(input: String, expected: String)] = [
+      (#"{"a": trueish, "b": 1}"#, #"{"a":null,"b":1}"#),
+      (#"{"a": falsehood, "b": 1}"#, #"{"a":null,"b":1}"#),
+      ("[nullable, 1]", "[null,1]"),
+      (#"{"a": true_1, "b": true}"#, #"{"a":null,"b":true}"#),
+      (#"{"a": "hello" junk}"#, #"{"a":"hello"}"#),
+      (#"{"a": {junk "b": 1}}"#, #"{"a":{"b":1}}"#),
+      (#"{"items": [] junk}"#, #"{"items":[]}"#)
+    ]
+
+    for testCase in cases {
+      let sanitized = SwiftJSONSanitizer.sanitize(testCase.input, options: .minify)
+      XCTAssertEqual(sanitized, testCase.expected, "Input: \(testCase.input)")
+      _ = try jsonObject(from: sanitized)
+    }
+  }
+
+  func testSingleQuotedStringsAndUnquotedObjectKeys() throws {
+    let cases: [(input: String, expected: String)] = [
+      ("{'key': 'value'}", #"{"key":"value"}"#),
+      (#"{'a': 'it\'s "ok"'}"#, #"{"a":"it's \"ok\""}"#),
+      ("{'a': True, 'b': False, 'c': None, 'd': 'ok'}", #"{"a":true,"b":false,"c":null,"d":"ok"}"#),
+      ("{'a': 'line1\nline2'}", #"{"a":"line1\nline2"}"#),
+      ("{'a': 'trail\\", #"{"a":"trail\\"}"#),
+      ("['a' 'b',]", #"["a","b"]"#),
+      (#"{key: "value", count: 1}"#, #"{"key":"value","count":1}"#),
+      ("{a-b: 1, _c: 2, $d: 3}", #"{"a-b":1,"_c":2,"$d":3}"#),
+      ("{a: 1 b: 2}", #"{"a":1,"b":2}"#),
+      ("{key:", #"{"key":null}"#),
+      ("{key", "{}")
+    ]
+
+    for testCase in cases {
+      let sanitized = SwiftJSONSanitizer.sanitize(testCase.input, options: .minify)
+      XCTAssertEqual(sanitized, testCase.expected, "Input: \(testCase.input)")
+      _ = try jsonObject(from: sanitized)
+    }
+  }
+
+  func testCommentsWrappersAndTrailingGarbage() throws {
+    let cases: [(input: String, expected: String)] = [
+      ("{\n  // line comment\n  \"a\": 1\n}", #"{"a":1}"#),
+      ("{/* block */ \"a\": /* inline */ 1}", #"{"a":1}"#),
+      ("/* leading {not json} */\n{\"a\": 1}", #"{"a":1}"#),
+      ("{\"a\": 1, /* trailing */ }", #"{"a":1}"#),
+      ("{\"a\": /* unterminated", #"{"a":null}"#),
+      ("{\"a\": 1} // eof comment", #"{"a":1}"#),
+      ("```json\n{\"a\": 1}\n```", #"{"a":1}"#),
+      ("```\n[1, 2, 3]\n```", "[1,2,3]"),
+      (")]}',\n{\"a\": 1}", #"{"a":1}"#),
+      ("while(1);{\"a\": 1}", #"{"a":1}"#),
+      ("callback({\"a\": 1});", #"{"a":1}"#),
+      ("Here is the JSON:\n{\"a\": 1}", #"{"a":1}"#),
+      ("---\n{\"a\": 1}", #"{"a":1}"#),
+      ("... loading\n{\"a\": 1}", #"{"a":1}"#),
+      (#"{"a": 1} trailing garbage"#, #"{"a":1}"#),
+      (#"{"a": 1}<br/><b>PHP Warning</b>"#, #"{"a":1}"#),
+      (#"{"a": 1}{"b": 2}"#, #"{"a":1}"#),
+      (#"{"a": 1 {"b": 2}"#, #"{"a":1}"#),
+      (#"{"body": <style>body{color:red}</style>, "ok": true}"#, #"{"body":null,"ok":true}"#),
+      (#"{"body": <div class="err">404</div>, "ok": true}"#, #"{"body":null,"ok":true}"#),
+      ("{\u{00A0}\"a\":\u{00A0}1}", #"{"a":1}"#)
+    ]
+
+    for testCase in cases {
+      let sanitized = SwiftJSONSanitizer.sanitize(testCase.input, options: .minify)
+      XCTAssertEqual(sanitized, testCase.expected, "Input: \(testCase.input)")
+      _ = try jsonObject(from: sanitized)
+    }
+  }
+
+  func testIgnoredValuesWithURLsCommentsAndUnquotedSiblingKeys() throws {
+    let cases: [(input: String, expected: String)] = [
+      // `//` and `/*` inside ignored HTML/URL values must not trigger comment skipping.
+      (
+        #"{"body":<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01//EN"><HTML>Not Found</HTML>,"status":404}"#,
+        #"{"body":null,"status":404}"#
+      ),
+      (
+        #"{"error":<a href="https://example.com/help">Help</a>,"code":500}"#,
+        #"{"error":null,"code":500}"#
+      ),
+      (
+        #"{"items":[<a href="https://example.com">404</a>,"next"]}"#,
+        #"{"items":[null,"next"]}"#
+      ),
+      (
+        #"{"path":/tmp/*.log,"ok":true}"#,
+        #"{"path":null,"ok":true}"#
+      ),
+      // URL schemes after commas inside ignored HTML must not be mistaken for unquoted keys.
+      (
+        #"{"body":<html>Visit, https://example.com</html>,"ok":true}"#,
+        #"{"body":null,"ok":true}"#
+      ),
+      // Single-line prose/URL prefixes must not treat `https://` as a comment hiding the JSON.
+      (
+        #"Response from https://api.example.com: {"a": 1}"#,
+        #"{"a":1}"#
+      ),
+      (
+        "Response from https://api.example.com: not json",
+        "{}"
+      ),
+      (
+        "Here is JSON:\n// note with {brace}\n{\"a\": 1}",
+        #"{"a":1}"#
+      ),
+      // Unquoted object keys following ignored values must terminate ignored-value recovery.
+      (
+        "{a: undefined, b: 1, c: 2}",
+        #"{"a":null,"b":1,"c":2}"#
+      ),
+      (
+        "{name: John, age: 30}",
+        #"{"name":null,"age":30}"#
+      ),
+      (
+        "{body: <html>404</html>, ok: true}",
+        #"{"body":null,"ok":true}"#
+      ),
+      (
+        "{onClick: function(){ return [1, 2]; }, id: 1}",
+        #"{"onClick":null,"id":1}"#
+      ),
+      // `undefined` behaves as a null keyword (preserving array lengths and sibling fields),
+      // and JSONC comments immediately after a comma following an ignored value do not drop siblings.
+      (
+        "[undefined, undefined, 1]",
+        "[null,null,1]"
+      ),
+      (
+        #"{"a": undefined, /* note */ "b": 1}"#,
+        #"{"a":null,"b":1}"#
+      ),
+      (
+        "{\"a\": foo,\n // next field\n \"b\": 1\n}",
+        #"{"a":null,"b":1}"#
+      ),
+      (
+        #"{"a": foo, /* } */ "b": 1}"#,
+        #"{"a":null,"b":1}"#
+      ),
+      (
+        "[foo, /* next */ 1, 2]",
+        "[null,1,2]"
+      ),
+      (
+        #"[{"a": foo, /* trailing } */ }, {"b": 1}]"#,
+        #"[{"a":null},{"b":1}]"#
+      ),
+      (
+        #"{"body":<html>a, //cdn.example.com</html>,"ok":true}"#,
+        #"{"body":null,"ok":true}"#
+      ),
+      (
+        #"{"body":<html>a, /* unclosed,"ok":true}"#,
+        #"{"body":null,"ok":true}"#
+      )
+    ]
+
+    for testCase in cases {
+      let sanitized = SwiftJSONSanitizer.sanitize(testCase.input, options: .minify)
+      XCTAssertEqual(sanitized, testCase.expected, "Input: \(testCase.input)")
+      _ = try jsonObject(from: sanitized)
+    }
+  }
+
+  func testNestedKeylessContainersAndGluedNumericSuffixes() throws {
+    let cases: [(input: String, expected: String)] = [
+      // Keyless `{` / `[` inside nested objects unwind enclosing objects to stay valid JSON.
+      (#"{"outer": {"a": 1 {"b": 2}}}"#, #"{"outer":{"a":1}}"#),
+      (#"{"outer": {"a": 1, {"b": 2}}}"#, #"{"outer":{"a":1}}"#),
+      (#"{"outer": {"a": [1] [2]}}"#, #"{"outer":{"a":[1]}}"#),
+      (#"{"outer": {"a" {"b": 1}}}"#, #"{"outer":{"a":null}}"#),
+      (
+        #"{"responses": [{"outer": {"body": {"a": 1}, {"outer": {"body": {"b": 2}}}]}"#,
+        #"{"responses":[{"outer":{"body":{"a":1}}},{"outer":{"body":{"b":2}}}]}"#
+      ),
+      // Malformed suffixes glued to numbers (including `-` / `+`) or garbage identifiers inside arrays
+      // do not fabricate extra elements, while whitespace-separated values still recover missing commas.
+      ("[12abc34, 5]", "[12,5]"),
+      ("[12.34.56, 7]", "[12.34,7]"),
+      ("[12e+5e2, 7]", "[12e+5,7]"),
+      ("[12e+foo, 5]", "[12,5]"),
+      ("[12 abc34, 5]", "[12,5]"),
+      ("[2024-01-15, 5]", "[2024,5]"),
+      (#"{"ids": [123-456, 789]}"#, #"{"ids":[123,789]}"#),
+      ("[90-95]", "[90]"),
+      ("[1+2]", "[1]"),
+      ("[1 -2]", "[1,-2]"),
+      ("[1 2]", "[1,2]")
+    ]
+
+    for testCase in cases {
+      let sanitized = SwiftJSONSanitizer.sanitize(testCase.input, options: .minify)
+      XCTAssertEqual(sanitized, testCase.expected, "Input: \(testCase.input)")
+      _ = try jsonObject(from: sanitized)
+    }
+  }
+
+  func testStartFragmentInferenceNumericWrappersAndStrayApostrophes() throws {
+    let cases: [(input: String, expected: String)] = [
+      // Bare closing brackets and array fragments infer `[` even when elements contain `{...}` or keywords.
+      ("]", "[]"),
+      ("NaN, 1, 2]", "[null,1,2]"),
+      ("1, 2, {\"a\": 1}]", "[1,2,{\"a\":1}]"),
+      ("\"a\", \"b\"]", "[\"a\",\"b\"]"),
+      // Numeric and literal-prefixed log/HTTP/prose wrappers skip to the embedded root container.
+      ("2026-12-07 10:00:00 INFO {\"status\":\"ok\",\"id\":42}", "{\"status\":\"ok\",\"id\":42}"),
+      ("200 OK\n{\"status\":\"ok\"}", "{\"status\":\"ok\"}"),
+      ("1. {\"status\":\"ok\"}", "{\"status\":\"ok\"}"),
+      ("True, here is the JSON:\n{\"a\": 1}", "{\"a\":1}"),
+      // Stray apostrophes in contractions/prose after a value do not swallow the rest of the payload.
+      (#"{"ok": true (it's verified), "id": 7}"#, #"{"ok":true,"id":7}"#),
+      ("[true, false (doesn't matter), 3]", "[true,false,3]"),
+      (#"{"a": 1 ' stray apostrophe, "id": 7}"#, #"{"a":1,"id":7}"#),
+      (#"{"a": 1 ('note'), "id": 7}"#, #"{"a":1,"id":7}"#),
+      ("[true, false ('note'), 3]", "[true,false,3]"),
+      ("{'a': 1 'b': 2}", #"{"a":1,"b":2}"#)
+    ]
+
+    for testCase in cases {
+      let sanitized = SwiftJSONSanitizer.sanitize(testCase.input, options: .minify)
+      XCTAssertEqual(sanitized, testCase.expected, "Input: \(testCase.input)")
+      _ = try jsonObject(from: sanitized)
+    }
+  }
+
+  func testLargeNonJSONIdentifierRunsStayLinearTime() throws {
+    let largeObjectGarbage = "{" + String(repeating: "a", count: 100_000) + "}"
+    let largeBase64Like = String(repeating: "AbCdEf0123_-", count: 10_000) // 120 KB with no `{`, `[`, or `:`
+    let repeatedIgnoredLineComments = "{\"a\":x" + String(repeating: ",a//", count: 25_000) + "}"
+    let repeatedIgnoredBlockComments = "{\"a\":x" + String(repeating: ",a/*", count: 25_000) + "}"
+    let repeatedCommaBlockComments = "{\"a\":x" + String(repeating: ",/*", count: 25_000) + "}"
+    let repeatedCommaLineComments = "{\"a\":x" + String(repeating: ",//", count: 25_000) + "}"
+    let repeatedEscapedApostrophes = "{\"a\":1" + String(repeating: "\\'", count: 25_000) + "}"
+
+    let start = Date()
+    XCTAssertEqual(SwiftJSONSanitizer.sanitize(largeObjectGarbage, options: .minify), "{}")
+    XCTAssertEqual(SwiftJSONSanitizer.sanitize(largeBase64Like, options: .minify), "{}")
+    XCTAssertEqual(SwiftJSONSanitizer.sanitize(repeatedIgnoredLineComments, options: .minify), #"{"a":null}"#)
+    XCTAssertEqual(SwiftJSONSanitizer.sanitize(repeatedIgnoredBlockComments, options: .minify), #"{"a":null}"#)
+    XCTAssertEqual(SwiftJSONSanitizer.sanitize(repeatedCommaBlockComments, options: .minify), #"{"a":null}"#)
+    XCTAssertEqual(SwiftJSONSanitizer.sanitize(repeatedCommaLineComments, options: .minify), #"{"a":null}"#)
+    XCTAssertEqual(SwiftJSONSanitizer.sanitize(repeatedEscapedApostrophes, options: .minify), #"{"a":1}"#)
+    let elapsed = Date().timeIntervalSince(start)
+    XCTAssertLessThan(elapsed, 2.0, "Non-JSON adversarial runs should complete in linear time (took \(elapsed)s)")
   }
 }
 

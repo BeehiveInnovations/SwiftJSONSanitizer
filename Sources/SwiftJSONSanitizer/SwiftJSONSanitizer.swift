@@ -63,9 +63,6 @@ public struct SwiftJSONSanitizer {
     static let afterValue: ExpectedTokens = ExpectedTokens(
       rawValue: comma.rawValue | objectEnd.rawValue | arrayEnd.rawValue
     )
-    static let numberContinuation: ExpectedTokens = ExpectedTokens(
-      rawValue: valueNumber.rawValue | afterValue.rawValue
-    )
     static let objectStart: ExpectedTokens = ExpectedTokens(
       rawValue: keyStart.rawValue | objectEnd.rawValue
     )
@@ -582,6 +579,8 @@ public struct SwiftJSONSanitizer {
     var expectedTypes: ExpectedTokens = .containerStart
     var valueWillStart = false
     var valueBeingIgnored = false
+    var ignoredBraceDepth = 0
+    var ignoredCommentLookaheadFloor = 0
 
     guard let base = bytes.baseAddress, count > 0 else {
       openContainer(
@@ -603,34 +602,25 @@ public struct SwiftJSONSanitizer {
       currentIndex = 3
     }
 
-    // Skip leading whitespace.
-    while currentIndex < count, isWhitespace(base[currentIndex]) {
-      currentIndex &+= 1
-    }
+    // Skip leading whitespace, NBSP, and comments.
+    currentIndex = skipTrivia(base: base, count: count, from: currentIndex)
 
-    // Determine whether input starts with a valid opening container ('{' or '[').
+    // Determine whether input starts with a valid opening container ('{' or '['),
+    // skipping wrapper prefixes (e.g. Markdown fences, XSSI guards, JSONP) when present.
     let isValidJsonStart: Bool
     let startingIsObject: Bool
 
     if currentIndex < count {
-      let firstNonWhitespace = base[currentIndex]
-      if firstNonWhitespace == 0x7B || firstNonWhitespace == 0x5B { // '{' or '['
+      let firstByte = base[currentIndex]
+      if firstByte == 0x7B || firstByte == 0x5B { // '{' or '['
         isValidJsonStart = true
-        startingIsObject = firstNonWhitespace == 0x7B
+        startingIsObject = firstByte == 0x7B
       }
       else {
-        var firstRelevantIndex = currentIndex
-        while firstRelevantIndex < count {
-          let byte = base[firstRelevantIndex]
-          if byte == 0x7D || byte == 0x5D { // '}' or ']'
-            break
-          }
-          firstRelevantIndex &+= 1
-        }
-
-        let firstRelevantByte = firstRelevantIndex < count ? base[firstRelevantIndex] : 0x7D
-        startingIsObject = firstRelevantByte == 0x7D
-        isValidJsonStart = false
+        let startInfo = resolveNonContainerStart(base: base, count: count, from: currentIndex)
+        currentIndex = startInfo.index
+        isValidJsonStart = startInfo.isValidStart
+        startingIsObject = startInfo.startingIsObject
       }
     }
     else {
@@ -659,6 +649,7 @@ public struct SwiftJSONSanitizer {
         case 0x22: // '"'
           if expectedTypes.contains(.valueStringStart) {
             currentIndex = scanAndAppendString(base: base, count: count, startIndex: currentIndex, into: &outputBuffer)
+            valueWillStart = false
             expectedTypes = .afterValue
             continue
           }
@@ -667,25 +658,80 @@ public struct SwiftJSONSanitizer {
             expectedTypes = .colon
             continue
           }
+          else if !openedStructures.isEmpty, expectedTypes.contains(.comma), !valueBeingIgnored {
+            currentIndex = handleMissingCommaBeforeQuote(
+              base: base,
+              count: count,
+              startIndex: currentIndex,
+              isSingleQuoted: false,
+              openedStructures: &openedStructures,
+              expectedTypes: &expectedTypes,
+              formatter: formatter,
+              outputBuffer: &outputBuffer
+            )
+            continue
+          }
+
+        case 0x27: // '\'' (single-quoted string from JS/Python/LLM output)
+          if let nextIndex = handleSingleQuotedToken(
+            base: base,
+            count: count,
+            startIndex: currentIndex,
+            openedStructures: &openedStructures,
+            expectedTypes: &expectedTypes,
+            valueWillStart: &valueWillStart,
+            valueBeingIgnored: valueBeingIgnored,
+            formatter: formatter,
+            outputBuffer: &outputBuffer
+          ) {
+            currentIndex = nextIndex
+            continue
+          }
 
         case 0x7B, 0x5B: // '{' or '['
-          openContainer(
+          if valueBeingIgnored {
+            ignoredBraceDepth &+= 1
+            currentIndex &+= 1
+            continue
+          }
+          if !openContainer(
             byte,
             openedStructures: &openedStructures,
             expectedTypes: &expectedTypes,
             valueWillStart: &valueWillStart,
             formatter: formatter,
             outputBuffer: &outputBuffer
-          )
+          ) {
+            currentIndex = count
+            continue
+          }
 
         case 0x7D, 0x5D: // '}' or ']'
+          if valueBeingIgnored {
+            if ignoredBraceDepth > 0 {
+              ignoredBraceDepth &-= 1
+              currentIndex &+= 1
+              continue
+            }
+            valueBeingIgnored = false
+          }
+          else if expectedTypes == .afterColon || expectedTypes == .colon {
+            completeTruncatedObjectMember(expectedTypes: expectedTypes, formatter: formatter, into: &outputBuffer)
+            valueWillStart = false
+            expectedTypes = .afterValue
+          }
           closeContainer(
             closingIsObject: byte == 0x7D,
             openedStructures: &openedStructures,
             expectedTypes: &expectedTypes,
+            valueWillStart: &valueWillStart,
             formatter: formatter,
             outputBuffer: &outputBuffer
           )
+          if openedStructures.isEmpty {
+            currentIndex = count
+            continue
+          }
 
         case 0x3A: // ':'
           if expectedTypes.contains(.colon) {
@@ -699,58 +745,62 @@ public struct SwiftJSONSanitizer {
         case 0x2C: // ','
           if expectedTypes.contains(.comma) {
             if valueBeingIgnored {
-              var lookaheadIndex = currentIndex &+ 1
-              while lookaheadIndex < count, isWhitespace(base[lookaheadIndex]) {
-                lookaheadIndex &+= 1
-              }
-
-              if lookaheadIndex >= count {
-                valueBeingIgnored = false
+              if !shouldEndIgnoredValueAtComma(
+                base: base,
+                count: count,
+                commaIndex: currentIndex,
+                ignoredBraceDepth: ignoredBraceDepth,
+                inObject: openedStructures.lastIsObject,
+                valueBeingIgnored: &valueBeingIgnored,
+                commentLookaheadFloor: &ignoredCommentLookaheadFloor
+              ) {
                 currentIndex &+= 1
                 continue
               }
-
-              let nextByte = base[lookaheadIndex]
-              if nextByte == 0x7D || nextByte == 0x5D { // '}' or ']'
-                valueBeingIgnored = false
-                currentIndex &+= 1
-                continue
-              }
-
-              let isNextValueStart: Bool
-              if openedStructures.lastIsObject {
-                isNextValueStart = nextByte == 0x22 // '"'
-              }
-              else {
-                isNextValueStart = startsJSONValue(base: base, count: count, at: lookaheadIndex, firstByte: nextByte)
-              }
-
-              if !isNextValueStart {
-                currentIndex &+= 1
-                continue
-              }
-
-              valueBeingIgnored = false
             }
 
             processComma(openedStructures.count, formatter, &outputBuffer)
 
             if openedStructures.lastIsObject {
-              expectedTypes = .keyStart
+              expectedTypes = .objectStart
             }
             else {
               valueWillStart = true
               expectedTypes = .arrayElement
             }
           }
+          else if expectedTypes == .afterColon || expectedTypes == .colon {
+            completeTruncatedObjectMember(expectedTypes: expectedTypes, formatter: formatter, into: &outputBuffer)
+            valueWillStart = false
+            processComma(openedStructures.count, formatter, &outputBuffer)
+            expectedTypes = .objectStart
+          }
+
+        case 0x2F: // '/' (JS/JSONC line or block comment outside strings and ignored values)
+          if !valueBeingIgnored, let afterComment = skipCommentIfPresent(base: base, count: count, at: currentIndex) {
+            currentIndex = afterComment
+            continue
+          }
+          if valueWillStart {
+            valueWillStart = false
+            outputBuffer.append(.nullLiteral)
+            valueBeingIgnored = true
+            expectedTypes = .afterValue
+          }
 
         default:
           if valueWillStart {
             valueWillStart = false
 
-            if expectedTypes.contains(.valueNumber), isNumberStart(byte) {
-              currentIndex = scanAndAppendNumber(base: base, count: count, startIndex: currentIndex, into: &outputBuffer)
-              expectedTypes = .numberContinuation
+            if expectedTypes.contains(.valueNumber), isNumberTokenStart(base: base, count: count, at: currentIndex, firstByte: byte) {
+              currentIndex = scanAndAppendNumber(
+                base: base,
+                count: count,
+                startIndex: currentIndex,
+                valueBeingIgnored: &valueBeingIgnored,
+                into: &outputBuffer
+              )
+              expectedTypes = .afterValue
               continue
             }
 
@@ -762,22 +812,51 @@ public struct SwiftJSONSanitizer {
               continue
             }
 
+            if let nonStandardLength = matchNonStandardNullKeyword(base: base, count: count, at: currentIndex) {
+              outputBuffer.append(.nullLiteral)
+              currentIndex &+= nonStandardLength
+              expectedTypes = .afterValue
+              continue
+            }
+
+            if byte == 0xC2, currentIndex &+ 1 < count, base[currentIndex &+ 1] == 0xA0 {
+              valueWillStart = true
+              currentIndex &+= 2
+              continue
+            }
+
             // Unknown unquoted value: replace with `null` and ignore until the next delimiter.
             outputBuffer.append(.nullLiteral)
             valueBeingIgnored = true
             expectedTypes = .afterValue
           }
-          else if expectedTypes.contains(.valueNumber) {
-            outputBuffer.append(byte)
-            expectedTypes = .numberContinuation
+          else if !valueBeingIgnored, !openedStructures.isEmpty {
+            if let nextIndex = handleUnexpectedNonValueByte(
+              base: base,
+              count: count,
+              currentIndex: currentIndex,
+              byte: byte,
+              openedStructures: &openedStructures,
+              expectedTypes: &expectedTypes,
+              valueBeingIgnored: &valueBeingIgnored,
+              formatter: formatter,
+              outputBuffer: &outputBuffer
+            ) {
+              currentIndex = nextIndex
+              continue
+            }
           }
       }
 
       currentIndex &+= 1
     }
 
-    // Close any remaining open structures.
-    closeOpenStructures(&openedStructures, formatter, &outputBuffer)
+    finalizeAndCloseOpenStructures(
+      openedStructures: &openedStructures,
+      expectedTypes: expectedTypes,
+      formatter: formatter,
+      outputBuffer: &outputBuffer
+    )
   }
 }
 
@@ -799,20 +878,71 @@ extension SwiftJSONSanitizer {
     return byte <= 0x20 && ((UInt64(1) &<< byte) & 0x0000_0001_0000_2600) != 0
   }
 
-  /// Returns `true` if `byte` can start a JSON number token (`'0'...'9'`, `'-'`, or `'.'`).
+  /// Returns `true` if `byte` is an ASCII decimal digit (`'0'...'9'`).
   @inline(__always)
-  private static func isNumberStart(_ byte: UInt8) -> Bool {
+  private static func isDigit(_ byte: UInt8) -> Bool {
     return (byte &- 0x30) <= 9
-      || byte == 0x2D // '-'
-      || byte == 0x2E // '.'
   }
 
-  /// Returns `true` if `byte` is part of a standard JSON number literal (`0-9`, `.`, `-`, `+`, `e`, `E`).
+  /// Returns `true` if `byte` is a valid ASCII identifier start (`A-Z`, `a-z`, `_`, `$`).
   @inline(__always)
-  private static func isStandardNumberByte(_ byte: UInt8) -> Bool {
-    return isNumberStart(byte)
-      || byte == 0x2B // '+'
-      || (byte | 0x20) == 0x65 // 'e' / 'E'
+  private static func isIdentifierStart(_ byte: UInt8) -> Bool {
+    return ((byte | 0x20) &- 0x61) <= 25 || byte == 0x5F || byte == 0x24
+  }
+
+  /// Returns `true` if `byte` can continue an ASCII identifier (`A-Z`, `a-z`, `0-9`, `_`, `$`).
+  @inline(__always)
+  private static func isIdentifierContinue(_ byte: UInt8) -> Bool {
+    return isIdentifierStart(byte) || isDigit(byte)
+  }
+
+  /// Returns `true` if `base[index...]` can begin a JSON number (digit, signed digit/dot,
+  /// or leading dot followed by a digit).
+  @inline(__always)
+  private static func isNumberTokenStart(
+    base: UnsafePointer<UInt8>,
+    count: Int,
+    at index: Int,
+    firstByte: UInt8
+  ) -> Bool {
+    if isDigit(firstByte) {
+      return true
+    }
+    if index &+ 1 < count {
+      let next = base[index &+ 1]
+      if firstByte == 0x2D || firstByte == 0x2B { // '-' or '+'
+        return isDigit(next) || next == 0x2E
+      }
+      if firstByte == 0x2E { // '.'
+        return isDigit(next)
+      }
+    }
+    return false
+  }
+
+  /// Returns `true` if `byte` is one of the 8 single-character RFC 8259 JSON escapes
+  /// (`"`, `\`, `/`, `b`, `f`, `n`, `r`, `t`).
+  @inline(__always)
+  private static func isSimpleJSONEscape(_ byte: UInt8) -> Bool {
+    switch byte {
+      case 0x22, 0x5C, 0x2F, 0x62, 0x66, 0x6E, 0x72, 0x74:
+        return true
+      default:
+        return false
+    }
+  }
+
+  /// Returns the numeric value (`0...15`) of an ASCII hex digit, or `nil` if invalid.
+  @inline(__always)
+  private static func hexDigitValue(_ byte: UInt8) -> UInt16? {
+    if (byte &- 0x30) <= 9 {
+      return UInt16(byte &- 0x30)
+    }
+    let lower = byte | 0x20
+    if (lower &- 0x61) <= 5 {
+      return UInt16(lower &- 0x61) &+ 10
+    }
+    return nil
   }
 
   /// Loads 16 bytes from `pointer` into a `SIMD16<UInt8>` without alignment assumptions.
@@ -825,8 +955,243 @@ extension SwiftJSONSanitizer {
     return chunk
   }
 
+  /// Skips ASCII whitespace and UTF-8 NBSP (`0xC2 0xA0`) without consuming comments.
+  @inline(__always)
+  private static func skipWhitespaceAndNBSP(base: UnsafePointer<UInt8>, count: Int, from startIndex: Int) -> Int {
+    var index = startIndex
+    while index < count {
+      let byte = base[index]
+      if isWhitespace(byte) {
+        index &+= 1
+      }
+      else if byte == 0xC2, index &+ 1 < count, base[index &+ 1] == 0xA0 {
+        index &+= 2
+      }
+      else {
+        break
+      }
+    }
+    return index
+  }
+
+  /// Skips ASCII whitespace, UTF-8 NBSP (`0xC2 0xA0`), and JS/JSONC comments (`//`, `/* */`)
+  /// starting at `index`.
+  @inline(__always)
+  private static func skipTrivia(base: UnsafePointer<UInt8>, count: Int, from startIndex: Int) -> Int {
+    var index = startIndex
+    while index < count {
+      index = skipWhitespaceAndNBSP(base: base, count: count, from: index)
+      if index < count, base[index] == 0x2F, let afterComment = skipCommentIfPresent(base: base, count: count, at: index) {
+        index = afterComment
+      }
+      else {
+        break
+      }
+    }
+    return index
+  }
+
+  /// If `base[index...]` starts a `//` line comment or `/* */` block comment, returns the
+  /// byte index immediately after the comment; otherwise returns `nil`.
+  @inline(never)
+  private static func skipCommentIfPresent(base: UnsafePointer<UInt8>, count: Int, at index: Int) -> Int? {
+    guard index &+ 1 < count else {
+      return nil
+    }
+    let second = base[index &+ 1]
+    if second == 0x2F { // '//'
+      var cursor = index &+ 2
+      while cursor < count, base[cursor] != 0x0A, base[cursor] != 0x0D {
+        cursor &+= 1
+      }
+      return cursor
+    }
+    if second == 0x2A { // '/*'
+      var cursor = index &+ 2
+      while cursor &+ 1 < count {
+        if base[cursor] == 0x2A, base[cursor &+ 1] == 0x2F {
+          return cursor &+ 2
+        }
+        cursor &+= 1
+      }
+      return count
+    }
+    return nil
+  }
+
+  /// Returns `true` when `afterToken` is followed (after trivia) by `]` or by `,`
+  /// leading into another JSON value, `]`, or EOF, identifying a bare JSON array fragment
+  /// missing its opening `[`.
+  @inline(__always)
+  private static func isBareArrayContinuation(
+    base: UnsafePointer<UInt8>,
+    count: Int,
+    afterToken: Int
+  ) -> Bool {
+    let after = skipTrivia(base: base, count: count, from: afterToken)
+    guard after < count else {
+      return false
+    }
+    if base[after] == 0x5D { // ']'
+      return true
+    }
+    if base[after] == 0x2C { // ','
+      let afterComma = skipTrivia(base: base, count: count, from: after &+ 1)
+      return afterComma >= count
+        || base[afterComma] == 0x5D
+        || startsJSONValue(base: base, count: count, at: afterComma, firstByte: base[afterComma])
+    }
+    return false
+  }
+
+  /// Resolves a non-`{`/non-`[` start by either inferring a missing opening `{` / `[`
+  /// for genuine bare JSON fragments (`"key": ...`, `1,2,3]]`, `NaN, 1, 2]`), or skipping
+  /// a non-JSON wrapper prefix (Markdown fence, XSSI guard, JSONP, log/HTTP/prose header)
+  /// to the first root container.
+  @inline(never)
+  private static func resolveNonContainerStart(
+    base: UnsafePointer<UInt8>,
+    count: Int,
+    from startIndex: Int
+  ) -> (index: Int, isValidStart: Bool, startingIsObject: Bool) {
+    let firstByte = base[startIndex]
+
+    if firstByte == 0x22 || firstByte == 0x27 { // '"' or '\''
+      var cursor = startIndex &+ 1
+      while cursor < count {
+        let byte = base[cursor]
+        if byte == 0x5C { // '\'
+          cursor &+= 2
+          continue
+        }
+        if byte == firstByte {
+          let afterQuote = skipTrivia(base: base, count: count, from: cursor &+ 1)
+          if afterQuote < count, base[afterQuote] == 0x3A { // ':'
+            return (startIndex, false, true)
+          }
+          if isBareArrayContinuation(base: base, count: count, afterToken: cursor &+ 1) {
+            return (startIndex, false, false)
+          }
+          break
+        }
+        cursor &+= 1
+      }
+    }
+    else if isNumberTokenStart(base: base, count: count, at: startIndex, firstByte: firstByte) {
+      var cursor = startIndex
+      if base[cursor] == 0x2D || base[cursor] == 0x2B { // '-' or '+'
+        cursor &+= 1
+      }
+      while cursor < count, isDigit(base[cursor]) {
+        cursor &+= 1
+      }
+      if cursor < count, base[cursor] == 0x2E { // '.'
+        cursor &+= 1
+        while cursor < count, isDigit(base[cursor]) {
+          cursor &+= 1
+        }
+      }
+      if cursor < count, (base[cursor] | 0x20) == 0x65 { // 'e' / 'E'
+        cursor &+= 1
+        if cursor < count, (base[cursor] == 0x2B || base[cursor] == 0x2D) {
+          cursor &+= 1
+        }
+        while cursor < count, isDigit(base[cursor]) {
+          cursor &+= 1
+        }
+      }
+      if isBareArrayContinuation(base: base, count: count, afterToken: cursor) {
+        return (startIndex, false, false)
+      }
+    }
+    else if let keywordLength = matchLiteral(base: base, count: count, at: startIndex, firstByte: firstByte)?.byteCount
+      ?? matchNonStandardNullKeyword(base: base, count: count, at: startIndex) {
+      let afterKeyword = skipTrivia(base: base, count: count, from: startIndex &+ keywordLength)
+      if afterKeyword < count, base[afterKeyword] == 0x3A { // ':'
+        return (startIndex, false, true)
+      }
+      if isBareArrayContinuation(base: base, count: count, afterToken: startIndex &+ keywordLength) {
+        return (startIndex, false, false)
+      }
+    }
+
+    // Not confirmed as a bare fragment: scan past wrapper prefixes to the first `{` or `[`.
+    var cursor = startIndex
+    while cursor < count {
+      let byte = base[cursor]
+      if byte == 0x7B || byte == 0x5B { // '{' or '['
+        return (cursor, true, byte == 0x7B)
+      }
+      // Only treat `//` or `/*` as a comment in wrapper text when preceded by whitespace
+      // (avoids mistaking `http://` / `https://` in single-line prose/log prefixes for comments).
+      if byte == 0x2F,
+         cursor == startIndex || isWhitespace(base[cursor &- 1]),
+         let afterComment = skipCommentIfPresent(base: base, count: count, at: cursor) {
+        cursor = afterComment
+        continue
+      }
+      cursor &+= 1
+    }
+
+    // No opening container found anywhere: infer `{` vs `[` from the first closing delimiter.
+    var firstRelevantIndex = startIndex
+    while firstRelevantIndex < count {
+      let byte = base[firstRelevantIndex]
+      if byte == 0x7D || byte == 0x5D { // '}' or ']'
+        break
+      }
+      firstRelevantIndex &+= 1
+    }
+
+    let firstRelevantByte = firstRelevantIndex < count ? base[firstRelevantIndex] : 0x7D
+    return (startIndex, false, firstRelevantByte == 0x7D)
+  }
+
+  /// Advances past an unquoted ASCII identifier run (`A-Z`, `a-z`, `0-9`, `_`, `$`, `-`)
+  /// starting at `startIndex` and returns its exclusive end index.
+  @inline(__always)
+  private static func scanIdentifierEnd(
+    base: UnsafePointer<UInt8>,
+    count: Int,
+    from startIndex: Int
+  ) -> Int {
+    var end = startIndex &+ 1
+    while end < count, (isIdentifierContinue(base[end]) || base[end] == 0x2D) {
+      end &+= 1
+    }
+    return end
+  }
+
+  /// Scans an identifier run starting at `startIndex` and checks whether it is followed
+  /// (after optional whitespace/comments when `allowComments` is `true`) by `:`.
+  ///
+  /// Always returns the identifier's exclusive `end` index so callers can advance past
+  /// rejected runs in O(N) total time instead of rescanning suffixes. Rejects URL schemes
+  /// (`scheme://...`) so unquoted URLs in prose/HTML are not mistaken for object keys.
+  @inline(never)
+  private static func scanUnquotedIdentifier(
+    base: UnsafePointer<UInt8>,
+    count: Int,
+    startIndex: Int,
+    allowComments: Bool = true
+  ) -> (end: Int, isKey: Bool) {
+    let end = scanIdentifierEnd(base: base, count: count, from: startIndex)
+    let afterTrivia = allowComments
+      ? skipTrivia(base: base, count: count, from: end)
+      : skipWhitespaceAndNBSP(base: base, count: count, from: end)
+    var isKey = afterTrivia < count && base[afterTrivia] == 0x3A // ':'
+    if isKey,
+       afterTrivia == end,
+       afterTrivia &+ 2 < count,
+       base[afterTrivia &+ 1] == 0x2F,
+       base[afterTrivia &+ 2] == 0x2F {
+      isKey = false
+    }
+    return (end, isKey)
+  }
+
   /// Matches an ASCII case-insensitive JSON keyword literal (`true`, `false`, or `null`)
-  /// starting at `index`, given its already-loaded `firstByte`.
+  /// starting at `index`, requiring a non-identifier boundary immediately after the keyword.
   @inline(__always)
   private static func matchLiteral(
     base: UnsafePointer<UInt8>,
@@ -834,6 +1199,7 @@ extension SwiftJSONSanitizer {
     at index: Int,
     firstByte: UInt8
   ) -> JSONLiteral? {
+    let literal: JSONLiteral
     switch firstByte | 0x20 {
       case 0x74: // 't' -> "true"
         guard index &+ 4 <= count,
@@ -842,7 +1208,7 @@ extension SwiftJSONSanitizer {
               (base[index &+ 3] | 0x20) == 0x65 else {
           return nil
         }
-        return .trueLiteral
+        literal = .trueLiteral
 
       case 0x66: // 'f' -> "false"
         guard index &+ 5 <= count,
@@ -852,7 +1218,7 @@ extension SwiftJSONSanitizer {
               (base[index &+ 4] | 0x20) == 0x65 else {
           return nil
         }
-        return .falseLiteral
+        literal = .falseLiteral
 
       case 0x6E: // 'n' -> "null"
         guard index &+ 4 <= count,
@@ -861,11 +1227,17 @@ extension SwiftJSONSanitizer {
               (base[index &+ 3] | 0x20) == 0x6C else {
           return nil
         }
-        return .nullLiteral
+        literal = .nullLiteral
 
       default:
         return nil
     }
+
+    let end = index &+ literal.byteCount
+    if end < count, isIdentifierContinue(base[end]) {
+      return nil
+    }
+    return literal
   }
 
   /// Returns `true` if `base[index...]` begins a recognizable JSON value token.
@@ -876,18 +1248,152 @@ extension SwiftJSONSanitizer {
     at index: Int,
     firstByte: UInt8
   ) -> Bool {
-    if firstByte == 0x22 || firstByte == 0x7B || firstByte == 0x5B || isNumberStart(firstByte) {
+    if firstByte == 0x22
+      || firstByte == 0x27
+      || firstByte == 0x7B
+      || firstByte == 0x5B
+      || isNumberTokenStart(base: base, count: count, at: index, firstByte: firstByte) {
       return true
     }
     return matchLiteral(base: base, count: count, at: index, firstByte: firstByte) != nil
+      || matchNonStandardNullKeyword(base: base, count: count, at: index) != nil
   }
 
-  /// Scans a JSON string starting at the opening `"` at `startIndex`, appends the full
-  /// span in one contiguous copy, and auto-closes unterminated strings at EOF (preserving
-  /// an odd trailing backslash).
+  /// Matches non-JSON null-equivalent keywords emitted by Python/JavaScript serializers
+  /// (`NaN`, `Infinity`, `-Infinity`, `+Infinity`, `None`, `undefined`) with a trailing word
+  /// boundary, returning the consumed byte count so array lengths and sibling fields are preserved.
+  @inline(never)
+  private static func matchNonStandardNullKeyword(
+    base: UnsafePointer<UInt8>,
+    count: Int,
+    at index: Int
+  ) -> Int? {
+    let first = base[index]
+    let length: Int
+    if first == 0x4E { // 'N' -> "NaN" or "None"
+      if index &+ 3 <= count, base[index &+ 1] == 0x61, base[index &+ 2] == 0x4E {
+        length = 3 // "NaN"
+      }
+      else if index &+ 4 <= count,
+              base[index &+ 1] == 0x6F,
+              base[index &+ 2] == 0x6E,
+              base[index &+ 3] == 0x65 {
+        length = 4 // "None"
+      }
+      else {
+        return nil
+      }
+    }
+    else if first == 0x75 { // 'u' -> "undefined"
+      guard index &+ 9 <= count,
+            base[index &+ 1] == 0x6E, // 'n'
+            base[index &+ 2] == 0x64, // 'd'
+            base[index &+ 3] == 0x65, // 'e'
+            base[index &+ 4] == 0x66, // 'f'
+            base[index &+ 5] == 0x69, // 'i'
+            base[index &+ 6] == 0x6E, // 'n'
+            base[index &+ 7] == 0x65, // 'e'
+            base[index &+ 8] == 0x64 else { // 'd'
+        return nil
+      }
+      length = 9
+    }
+    else {
+      var cursor = index
+      if first == 0x2D || first == 0x2B { // '-' or '+'
+        cursor &+= 1
+      }
+      guard cursor &+ 8 <= count,
+            base[cursor] == 0x49,      // 'I'
+            base[cursor &+ 1] == 0x6E, // 'n'
+            base[cursor &+ 2] == 0x66, // 'f'
+            base[cursor &+ 3] == 0x69, // 'i'
+            base[cursor &+ 4] == 0x6E, // 'n'
+            base[cursor &+ 5] == 0x69, // 'i'
+            base[cursor &+ 6] == 0x74, // 't'
+            base[cursor &+ 7] == 0x79 else { // 'y'
+        return nil
+      }
+      length = (cursor &- index) &+ 8
+    }
+
+    let end = index &+ length
+    if end < count, isIdentifierContinue(base[end]) {
+      return nil
+    }
+    return length
+  }
+
+  /// Appends an RFC 8259 JSON escape sequence for an ASCII control byte (`0x00...0x1F`).
+  @inline(never)
+  private static func appendEscapedControlByte(_ byte: UInt8, to outputBuffer: inout ByteBuffer) {
+    outputBuffer.append(0x5C) // '\'
+    switch byte {
+      case 0x08:
+        outputBuffer.append(0x62) // 'b'
+      case 0x09:
+        outputBuffer.append(0x74) // 't'
+      case 0x0A:
+        outputBuffer.append(0x6E) // 'n'
+      case 0x0C:
+        outputBuffer.append(0x66) // 'f'
+      case 0x0D:
+        outputBuffer.append(0x72) // 'r'
+      default:
+        let hiNibble = byte &>> 4
+        let loNibble = byte & 0x0F
+        let hiChar: UInt8 = hiNibble < 10 ? (0x30 &+ hiNibble) : (0x61 &+ (hiNibble &- 10))
+        let loChar: UInt8 = loNibble < 10 ? (0x30 &+ loNibble) : (0x61 &+ (loNibble &- 10))
+        outputBuffer.append(0x75) // 'u'
+        outputBuffer.append(0x30) // '0'
+        outputBuffer.append(0x30) // '0'
+        outputBuffer.append(hiChar)
+        outputBuffer.append(loChar)
+    }
+  }
+
+  /// Validates a `\uXXXX` escape (and any paired UTF-16 surrogate `\uDC00...\uDFFF`)
+  /// starting at `index` (where `base[index] == '\\'` and `base[index + 1] == 'u'`).
+  ///
+  /// - Returns: `6` for a valid non-surrogate escape, `12` for a valid surrogate pair,
+  ///   or `0` if truncated, non-hex, or an unpaired surrogate.
+  @inline(never)
+  private static func validUnicodeEscapeLength(
+    base: UnsafePointer<UInt8>,
+    count: Int,
+    at index: Int
+  ) -> Int {
+    guard index &+ 6 <= count,
+          let h0 = hexDigitValue(base[index &+ 2]),
+          let h1 = hexDigitValue(base[index &+ 3]),
+          let h2 = hexDigitValue(base[index &+ 4]),
+          let h3 = hexDigitValue(base[index &+ 5]) else {
+      return 0
+    }
+    let codeUnit = (h0 &<< 12) | (h1 &<< 8) | (h2 &<< 4) | h3
+    if codeUnit < 0xD800 || codeUnit > 0xDFFF {
+      return 6
+    }
+    // Reject lone low surrogates; require a following low surrogate for high surrogates.
+    guard codeUnit <= 0xDBFF,
+          index &+ 12 <= count,
+          base[index &+ 6] == 0x5C,
+          base[index &+ 7] == 0x75,
+          let l0 = hexDigitValue(base[index &+ 8]),
+          let l1 = hexDigitValue(base[index &+ 9]),
+          let l2 = hexDigitValue(base[index &+ 10]),
+          let l3 = hexDigitValue(base[index &+ 11]) else {
+      return 0
+    }
+    let lowUnit = (l0 &<< 12) | (l1 &<< 8) | (l2 &<< 4) | l3
+    return (lowUnit >= 0xDC00 && lowUnit <= 0xDFFF) ? 12 : 0
+  }
+
+  /// Scans a double-quoted JSON string starting at the opening `"` at `startIndex`,
+  /// escaping unescaped control bytes (`0x00...0x1F`) and invalid backslash escapes,
+  /// and auto-closing unterminated strings at EOF.
   ///
   /// - Returns: The byte index immediately following the closing `"`, or `count` at EOF.
-  @inline(__always)
   private static func scanAndAppendString(
     base: UnsafePointer<UInt8>,
     count: Int,
@@ -897,7 +1403,9 @@ extension SwiftJSONSanitizer {
     #if _endian(little)
     let quoteVec = SIMD16<UInt8>(repeating: 0x22)
     let backslashVec = SIMD16<UInt8>(repeating: 0x5C)
+    let controlBoundVec = SIMD16<UInt8>(repeating: 0x20)
     #endif
+    var runStart = startIndex
     var index = startIndex &+ 1
     var hasDanglingEscape = false
 
@@ -905,7 +1413,7 @@ extension SwiftJSONSanitizer {
       #if _endian(little)
       while index &+ 16 <= count {
         let chunk = loadSIMD16(from: base.advanced(by: index))
-        let special = (chunk .== quoteVec) .| (chunk .== backslashVec)
+        let special = (chunk .== quoteVec) .| (chunk .== backslashVec) .| (chunk .< controlBoundVec)
         let lanes = unsafeBitCast(special, to: SIMD2<UInt64>.self)
         let lo = lanes[0]
         let hi = lanes[1]
@@ -924,22 +1432,100 @@ extension SwiftJSONSanitizer {
 
       let byte = base[index]
       if byte == 0x22 { // '"'
-        outputBuffer.append(base.advanced(by: startIndex), count: (index &- startIndex) &+ 1)
+        outputBuffer.append(base.advanced(by: runStart), count: (index &- runStart) &+ 1)
         return index &+ 1
       }
       if byte == 0x5C { // '\'
-        if index &+ 1 < count {
+        if index &+ 1 >= count {
+          hasDanglingEscape = true
+          break
+        }
+        let escaped = base[index &+ 1]
+        if isSimpleJSONEscape(escaped) {
           index &+= 2
           continue
         }
-        hasDanglingEscape = true
-        break
+        index = handleInvalidOrUnicodeEscape(
+          base: base,
+          count: count,
+          backslashIndex: index,
+          escaped: escaped,
+          runStart: &runStart,
+          into: &outputBuffer
+        )
+        continue
+      }
+      if byte < 0x20 { // unescaped control character
+        flushControlByte(
+          base: base,
+          index: index,
+          byte: byte,
+          runStart: &runStart,
+          into: &outputBuffer
+        )
+        index &+= 1
+        continue
       }
       index &+= 1
     }
 
     // Unterminated string at EOF: escape a dangling backslash before closing the string.
-    outputBuffer.append(base.advanced(by: startIndex), count: count &- startIndex)
+    return closeUnterminatedString(
+      base: base,
+      count: count,
+      runStart: runStart,
+      hasDanglingEscape: hasDanglingEscape,
+      into: &outputBuffer
+    )
+  }
+
+  /// Cold-path handler for `\uXXXX` and invalid backslash escapes inside double-quoted strings.
+  @inline(never)
+  private static func handleInvalidOrUnicodeEscape(
+    base: UnsafePointer<UInt8>,
+    count: Int,
+    backslashIndex: Int,
+    escaped: UInt8,
+    runStart: inout Int,
+    into outputBuffer: inout ByteBuffer
+  ) -> Int {
+    if escaped == 0x75 { // 'u'
+      let validLength = validUnicodeEscapeLength(base: base, count: count, at: backslashIndex)
+      if validLength > 0 {
+        return backslashIndex &+ validLength
+      }
+    }
+    outputBuffer.append(base.advanced(by: runStart), count: (backslashIndex &- runStart) &+ 1)
+    outputBuffer.append(0x5C)
+    let nextIndex = backslashIndex &+ 1
+    runStart = nextIndex
+    return nextIndex
+  }
+
+  /// Cold-path helper flushing the preceding clean span and escaping a raw control byte.
+  @inline(never)
+  private static func flushControlByte(
+    base: UnsafePointer<UInt8>,
+    index: Int,
+    byte: UInt8,
+    runStart: inout Int,
+    into outputBuffer: inout ByteBuffer
+  ) {
+    outputBuffer.append(base.advanced(by: runStart), count: index &- runStart)
+    appendEscapedControlByte(byte, to: &outputBuffer)
+    runStart = index &+ 1
+  }
+
+  /// Cold-path helper closing an unterminated double-quoted string at EOF.
+  @inline(never)
+  private static func closeUnterminatedString(
+    base: UnsafePointer<UInt8>,
+    count: Int,
+    runStart: Int,
+    hasDanglingEscape: Bool,
+    into outputBuffer: inout ByteBuffer
+  ) -> Int {
+    outputBuffer.append(base.advanced(by: runStart), count: count &- runStart)
     if hasDanglingEscape {
       outputBuffer.append(0x5C) // '\'
     }
@@ -947,25 +1533,298 @@ extension SwiftJSONSanitizer {
     return count
   }
 
-  /// Scans a contiguous run of standard JSON number bytes starting at `startIndex` and
-  /// appends them in one copy.
-  @inline(__always)
-  private static func scanAndAppendNumber(
+  /// Converts a single-quoted string (`'...'`) into a valid double-quoted JSON string,
+  /// escaping embedded `"` and control bytes, unescaping `\'`, and doubling invalid escapes.
+  @inline(never)
+  private static func scanAndAppendSingleQuotedString(
     base: UnsafePointer<UInt8>,
     count: Int,
     startIndex: Int,
     into outputBuffer: inout ByteBuffer
   ) -> Int {
+    outputBuffer.append(0x22) // '"'
     var index = startIndex &+ 1
-    while index < count, isStandardNumberByte(base[index]) {
+    var runStart = index
+
+    while index < count {
+      let byte = base[index]
+      if byte == 0x27 { // '\''
+        outputBuffer.append(base.advanced(by: runStart), count: index &- runStart)
+        outputBuffer.append(0x22) // '"'
+        return index &+ 1
+      }
+      if byte == 0x22 { // '"' inside single quotes must be escaped
+        outputBuffer.append(base.advanced(by: runStart), count: index &- runStart)
+        outputBuffer.append(0x5C) // '\'
+        outputBuffer.append(0x22) // '"'
+        index &+= 1
+        runStart = index
+        continue
+      }
+      if byte == 0x5C { // '\'
+        if index &+ 1 >= count {
+          outputBuffer.append(base.advanced(by: runStart), count: count &- runStart)
+          outputBuffer.append(0x5C) // escape dangling '\'
+          outputBuffer.append(0x22) // '"'
+          return count
+        }
+        let escaped = base[index &+ 1]
+        if escaped == 0x27 { // '\'' -> emit plain '\'' (invalid escape in JSON)
+          outputBuffer.append(base.advanced(by: runStart), count: index &- runStart)
+          outputBuffer.append(0x27)
+          index &+= 2
+          runStart = index
+          continue
+        }
+        if isSimpleJSONEscape(escaped) {
+          index &+= 2
+          continue
+        }
+        if escaped == 0x75 {
+          let validLength = validUnicodeEscapeLength(base: base, count: count, at: index)
+          if validLength > 0 {
+            index &+= validLength
+            continue
+          }
+        }
+        outputBuffer.append(base.advanced(by: runStart), count: (index &- runStart) &+ 1)
+        outputBuffer.append(0x5C)
+        index &+= 1
+        runStart = index
+        continue
+      }
+      if byte < 0x20 {
+        outputBuffer.append(base.advanced(by: runStart), count: index &- runStart)
+        appendEscapedControlByte(byte, to: &outputBuffer)
+        index &+= 1
+        runStart = index
+        continue
+      }
       index &+= 1
     }
-    outputBuffer.append(base.advanced(by: startIndex), count: index &- startIndex)
+
+    outputBuffer.append(base.advanced(by: runStart), count: count &- runStart)
+    outputBuffer.append(0x22) // '"'
+    return count
+  }
+
+  /// Scans an RFC 8259 JSON integer or decimal number in one fast inline pass and appends
+  /// it in one copy, delegating scientific notation and malformed numbers (`.5`, `5.`, `+5`,
+  /// `007`, `-`, `1e+`, `-Infinity`) to the cold `appendNormalizedNumber` path.
+  @inline(__always)
+  private static func scanAndAppendNumber(
+    base: UnsafePointer<UInt8>,
+    count: Int,
+    startIndex: Int,
+    valueBeingIgnored: inout Bool,
+    into outputBuffer: inout ByteBuffer
+  ) -> Int {
+    var index = startIndex
+    var byte = base[index]
+    if byte == 0x2D { // '-'
+      index &+= 1
+      byte = index < count ? base[index] : 0
+    }
+
+    var valid = false
+    if (byte &- 0x31) <= 8 { // '1'...'9'
+      index &+= 1
+      while index < count, isDigit(base[index]) {
+        index &+= 1
+      }
+      valid = true
+    }
+    else if byte == 0x30 { // '0'
+      index &+= 1
+      valid = index >= count || !isDigit(base[index])
+    }
+
+    if valid, index < count, base[index] == 0x2E { // '.'
+      index &+= 1
+      if index < count, isDigit(base[index]) {
+        index &+= 1
+        while index < count, isDigit(base[index]) {
+          index &+= 1
+        }
+      }
+      else {
+        valid = false
+      }
+    }
+
+    if valid, index < count, (base[index] | 0x20) == 0x65 { // 'e' / 'E'
+      valid = false
+    }
+
+    if valid {
+      outputBuffer.append(base.advanced(by: startIndex), count: index &- startIndex)
+      if index < count {
+        let trailing = base[index]
+        if trailing > 0x20, trailing != 0x2C, trailing != 0x5D, trailing != 0x7D {
+          return skipGluedNumberSuffixIfPresent(base: base, count: count, from: index)
+        }
+      }
+      return index
+    }
+
+    return appendNormalizedNumber(
+      base: base,
+      count: count,
+      startIndex: startIndex,
+      valueBeingIgnored: &valueBeingIgnored,
+      into: &outputBuffer
+    )
+  }
+
+  /// Cold-path helper skipping malformed trailing garbage glued directly onto a number
+  /// token (e.g. `12abc34`, `12.34.56`, `2024-01-15`, `1+2`) so suffixes are not split
+  /// into fabricated values.
+  @inline(never)
+  private static func skipGluedNumberSuffixIfPresent(
+    base: UnsafePointer<UInt8>,
+    count: Int,
+    from startIndex: Int
+  ) -> Int {
+    let first = base[startIndex]
+    guard isIdentifierContinue(first) || first == 0x2E || first == 0x2D || first == 0x2B else {
+      return startIndex
+    }
+    var index = startIndex &+ 1
+    while index < count {
+      let byte = base[index]
+      if isIdentifierContinue(byte) || byte == 0x2E || byte == 0x2B || byte == 0x2D {
+        index &+= 1
+      }
+      else {
+        break
+      }
+    }
     return index
   }
 
-  /// Handles opening a JSON object (`{`) or array (`[`), implicitly closing one prior
-  /// container and inserting a comma when a sibling container begins unexpectedly.
+  /// Normalizes a non-RFC number token (`.5`, `-.5`, `5.`, `+5`, `007`, incomplete exponents,
+  /// or bare `-`/`-Infinity`) into valid JSON (or `null` when no digits are present).
+  @inline(never)
+  private static func appendNormalizedNumber(
+    base: UnsafePointer<UInt8>,
+    count: Int,
+    startIndex: Int,
+    valueBeingIgnored: inout Bool,
+    into outputBuffer: inout ByteBuffer
+  ) -> Int {
+    var index = startIndex
+    var isNegative = false
+    if base[index] == 0x2D { // '-'
+      isNegative = true
+      index &+= 1
+    }
+    else if base[index] == 0x2B { // '+'
+      index &+= 1
+    }
+
+    let intStart = index
+    while index < count, isDigit(base[index]) {
+      index &+= 1
+    }
+    let intEnd = index
+    let hasIntDigits = intEnd > intStart
+
+    var fracStart = index
+    var fracEnd = index
+    if index < count, base[index] == 0x2E { // '.'
+      index &+= 1
+      fracStart = index
+      while index < count, isDigit(base[index]) {
+        index &+= 1
+      }
+      fracEnd = index
+    }
+    let hasFracDigits = fracEnd > fracStart
+
+    guard hasIntDigits || hasFracDigits else {
+      outputBuffer.append(.nullLiteral)
+      valueBeingIgnored = true
+      return max(startIndex &+ 1, index)
+    }
+
+    if isNegative {
+      outputBuffer.append(0x2D) // '-'
+    }
+
+    if hasIntDigits {
+      var trimmedStart = intStart
+      while trimmedStart &+ 1 < intEnd, base[trimmedStart] == 0x30 {
+        trimmedStart &+= 1
+      }
+      outputBuffer.append(base.advanced(by: trimmedStart), count: intEnd &- trimmedStart)
+    }
+    else {
+      outputBuffer.append(0x30) // leading '0' for `.5` / `-.5`
+    }
+
+    if hasFracDigits {
+      outputBuffer.append(0x2E) // '.'
+      outputBuffer.append(base.advanced(by: fracStart), count: fracEnd &- fracStart)
+    }
+
+    if index < count, (base[index] | 0x20) == 0x65 { // 'e' / 'E'
+      var expCursor = index &+ 1
+      if expCursor < count, (base[expCursor] == 0x2B || base[expCursor] == 0x2D) {
+        expCursor &+= 1
+      }
+      let expDigitsStart = expCursor
+      while expCursor < count, isDigit(base[expCursor]) {
+        expCursor &+= 1
+      }
+      if expCursor > expDigitsStart {
+        outputBuffer.append(base.advanced(by: index), count: expCursor &- index)
+      }
+      index = expCursor
+    }
+
+    if index < count {
+      let trailing = base[index]
+      if trailing > 0x20, trailing != 0x2C, trailing != 0x5D, trailing != 0x7D {
+        return skipGluedNumberSuffixIfPresent(base: base, count: count, from: index)
+      }
+    }
+    return index
+  }
+
+  /// Cold-path recovery unwinding enclosing unclosed objects when an unexpected `{` or `[`
+  /// arrives where a key or comma was expected.
+  ///
+  /// - Returns: `false` when unwinding closes the root container so trailing sibling containers
+  ///   are not concatenated after a finished root value.
+  @inline(never)
+  private static func unwindObjectsBeforeUnexpectedContainer<F: JSONFormatter>(
+    openedStructures: inout ContainerStack,
+    expectedTypes: inout ExpectedTokens,
+    formatter: F,
+    outputBuffer: inout ByteBuffer
+  ) -> Bool {
+    if expectedTypes == .colon {
+      completeTruncatedObjectMember(expectedTypes: expectedTypes, formatter: formatter, into: &outputBuffer)
+    }
+    outputBuffer.removeTrailingComma()
+    // Unwind any enclosing unclosed objects until we reach an enclosing array (or root).
+    // A bare `{` or `[` cannot legally appear directly inside an object without a key.
+    while openedStructures.lastIsObject {
+      closeTopContainer(&openedStructures, formatter, &outputBuffer)
+    }
+    if openedStructures.isEmpty {
+      return false
+    }
+    processComma(openedStructures.count, formatter, &outputBuffer)
+    return true
+  }
+
+  /// Handles opening a JSON object (`{`) or array (`[`), inserting a missing comma when
+  /// inside an array or implicitly closing unclosed objects before starting a sibling.
+  ///
+  /// - Returns: `false` when implicitly closing an unclosed root object finishes the document
+  ///   (so a stray second root container is not concatenated).
+  @discardableResult
   @inline(__always)
   private static func openContainer<F: JSONFormatter>(
     _ bracket: UInt8,
@@ -974,11 +1833,16 @@ extension SwiftJSONSanitizer {
     valueWillStart: inout Bool,
     formatter: F,
     outputBuffer: inout ByteBuffer
-  ) {
+  ) -> Bool {
     if !openedStructures.isEmpty, !expectedTypes.contains(.containerStart) {
-      outputBuffer.removeTrailingComma()
-      closeTopContainer(&openedStructures, formatter, &outputBuffer)
-      processComma(openedStructures.count, formatter, &outputBuffer)
+      guard unwindObjectsBeforeUnexpectedContainer(
+        openedStructures: &openedStructures,
+        expectedTypes: &expectedTypes,
+        formatter: formatter,
+        outputBuffer: &outputBuffer
+      ) else {
+        return false
+      }
     }
 
     let isObject = bracket == 0x7B
@@ -987,12 +1851,14 @@ extension SwiftJSONSanitizer {
     formatter.appendIndentation(level: openedStructures.count, to: &outputBuffer)
 
     if isObject {
+      valueWillStart = false
       expectedTypes = .objectStart
     }
     else {
       valueWillStart = true
       expectedTypes = .arrayElement
     }
+    return true
   }
 
   /// Handles closing a JSON object (`}`) or array (`]`), closing a mismatched inner
@@ -1002,6 +1868,7 @@ extension SwiftJSONSanitizer {
     closingIsObject: Bool,
     openedStructures: inout ContainerStack,
     expectedTypes: inout ExpectedTokens,
+    valueWillStart: inout Bool,
     formatter: F,
     outputBuffer: inout ByteBuffer
   ) {
@@ -1020,6 +1887,7 @@ extension SwiftJSONSanitizer {
       closeTopContainer(&openedStructures, formatter, &outputBuffer)
     }
 
+    valueWillStart = false
     expectedTypes = .afterValue
   }
 
@@ -1057,6 +1925,301 @@ extension SwiftJSONSanitizer {
     while !openedStructures.isEmpty {
       closeTopContainer(&openedStructures, formatter, &buffer)
     }
+  }
+
+  /// Cold-path handler for inserting a missing comma before a quoted key or string value.
+  @inline(never)
+  private static func handleMissingCommaBeforeQuote<F: JSONFormatter>(
+    base: UnsafePointer<UInt8>,
+    count: Int,
+    startIndex: Int,
+    isSingleQuoted: Bool,
+    openedStructures: inout ContainerStack,
+    expectedTypes: inout ExpectedTokens,
+    formatter: F,
+    outputBuffer: inout ByteBuffer
+  ) -> Int {
+    processComma(openedStructures.count, formatter, &outputBuffer)
+    let nextIndex = isSingleQuoted
+      ? scanAndAppendSingleQuotedString(base: base, count: count, startIndex: startIndex, into: &outputBuffer)
+      : scanAndAppendString(base: base, count: count, startIndex: startIndex, into: &outputBuffer)
+    expectedTypes = openedStructures.lastIsObject ? .colon : .afterValue
+    return nextIndex
+  }
+
+  /// Validates that an apostrophe arriving where a comma was expected actually begins a
+  /// closed single-quoted key (`'k':`) or array element (`'v',` / `'v']`), rather than an
+  /// apostrophe inside prose contractions (`it's`, `doesn't`) or stray text.
+  ///
+  /// Strictly O(N) overall because escaped `\'` bytes are rejected up front and every
+  /// unescaped `'` scans at most to the next unescaped `'` or newline.
+  @inline(never)
+  private static func isPlausibleMissingCommaSingleQuotedToken(
+    base: UnsafePointer<UInt8>,
+    count: Int,
+    startIndex: Int,
+    inObject: Bool
+  ) -> Bool {
+    if startIndex > 0 {
+      let previous = base[startIndex &- 1]
+      if isIdentifierContinue(previous) || previous == 0x5C {
+        return false
+      }
+    }
+
+    var cursor = startIndex &+ 1
+    while cursor < count {
+      let byte = base[cursor]
+      if byte == 0x5C { // '\'
+        cursor &+= 2
+        continue
+      }
+      if byte == 0x27 { // '\''
+        let after = skipWhitespaceAndNBSP(base: base, count: count, from: cursor &+ 1)
+        if inObject {
+          return after < count && base[after] == 0x3A // ':'
+        }
+        if after >= count {
+          return true
+        }
+        let next = base[after]
+        return next == 0x2C // ','
+          || next == 0x5D // ']'
+          || next == 0x7D // '}'
+          || startsJSONValue(base: base, count: count, at: after, firstByte: next)
+      }
+      if byte == 0x0A || byte == 0x0D {
+        return false
+      }
+      cursor &+= 1
+    }
+    return false
+  }
+
+  /// Cold-path handler for a single-quoted string token (`'...'`).
+  @inline(never)
+  private static func handleSingleQuotedToken<F: JSONFormatter>(
+    base: UnsafePointer<UInt8>,
+    count: Int,
+    startIndex: Int,
+    openedStructures: inout ContainerStack,
+    expectedTypes: inout ExpectedTokens,
+    valueWillStart: inout Bool,
+    valueBeingIgnored: Bool,
+    formatter: F,
+    outputBuffer: inout ByteBuffer
+  ) -> Int? {
+    if expectedTypes.contains(.valueStringStart) {
+      let nextIndex = scanAndAppendSingleQuotedString(base: base, count: count, startIndex: startIndex, into: &outputBuffer)
+      valueWillStart = false
+      expectedTypes = .afterValue
+      return nextIndex
+    }
+    if openedStructures.lastIsObject, expectedTypes.contains(.keyStart) {
+      let nextIndex = scanAndAppendSingleQuotedString(base: base, count: count, startIndex: startIndex, into: &outputBuffer)
+      expectedTypes = .colon
+      return nextIndex
+    }
+    if !openedStructures.isEmpty,
+       expectedTypes.contains(.comma),
+       !valueBeingIgnored,
+       isPlausibleMissingCommaSingleQuotedToken(
+         base: base,
+         count: count,
+         startIndex: startIndex,
+         inObject: openedStructures.lastIsObject
+       ) {
+      return handleMissingCommaBeforeQuote(
+        base: base,
+        count: count,
+        startIndex: startIndex,
+        isSingleQuoted: true,
+        openedStructures: &openedStructures,
+        expectedTypes: &expectedTypes,
+        formatter: formatter,
+        outputBuffer: &outputBuffer
+      )
+    }
+    return nil
+  }
+
+  /// Cold-path lookahead deciding whether a `,` terminates an ignored bogus value and
+  /// should be emitted into the output.
+  ///
+  /// Maintains `commentLookaheadFloor` as a monotonic high-water mark so comment lookahead
+  /// after commas stays strictly O(N) even on crafted inputs with repeated `,/*` or `,//`.
+  @inline(never)
+  private static func shouldEndIgnoredValueAtComma(
+    base: UnsafePointer<UInt8>,
+    count: Int,
+    commaIndex: Int,
+    ignoredBraceDepth: Int,
+    inObject: Bool,
+    valueBeingIgnored: inout Bool,
+    commentLookaheadFloor: inout Int
+  ) -> Bool {
+    if ignoredBraceDepth > 0 {
+      return false
+    }
+
+    var lookaheadIndex = skipWhitespaceAndNBSP(base: base, count: count, from: commaIndex &+ 1)
+    if lookaheadIndex >= count {
+      valueBeingIgnored = false
+      return false
+    }
+
+    var nextByte = base[lookaheadIndex]
+    if nextByte == 0x7D || nextByte == 0x5D { // '}' or ']'
+      valueBeingIgnored = false
+      return false
+    }
+
+    if nextByte == 0x2F { // '/' -> bounded O(N) JSONC comment lookahead after a comma
+      if lookaheadIndex < commentLookaheadFloor {
+        return false
+      }
+      let afterComments = skipTrivia(base: base, count: count, from: lookaheadIndex)
+      if afterComments > commentLookaheadFloor {
+        commentLookaheadFloor = afterComments
+      }
+      if afterComments == lookaheadIndex || afterComments >= count {
+        return false
+      }
+      lookaheadIndex = afterComments
+      nextByte = base[lookaheadIndex]
+      if nextByte == 0x7D || nextByte == 0x5D {
+        valueBeingIgnored = false
+        return false
+      }
+    }
+
+    let isNextValueStart: Bool
+    if inObject {
+      isNextValueStart = nextByte == 0x22
+        || nextByte == 0x27
+        || (isIdentifierStart(nextByte)
+            && scanUnquotedIdentifier(
+              base: base,
+              count: count,
+              startIndex: lookaheadIndex,
+              allowComments: false
+            ).isKey)
+    }
+    else {
+      isNextValueStart = startsJSONValue(base: base, count: count, at: lookaheadIndex, firstByte: nextByte)
+    }
+
+    if !isNextValueStart {
+      return false
+    }
+
+    valueBeingIgnored = false
+    return true
+  }
+
+  /// Cold-path handler for unexpected bytes outside `valueWillStart` (NBSP, unquoted object
+  /// keys, and missing commas before numbers/literals inside arrays).
+  @inline(never)
+  private static func handleUnexpectedNonValueByte<F: JSONFormatter>(
+    base: UnsafePointer<UInt8>,
+    count: Int,
+    currentIndex: Int,
+    byte: UInt8,
+    openedStructures: inout ContainerStack,
+    expectedTypes: inout ExpectedTokens,
+    valueBeingIgnored: inout Bool,
+    formatter: F,
+    outputBuffer: inout ByteBuffer
+  ) -> Int? {
+    if byte == 0xC2, currentIndex &+ 1 < count, base[currentIndex &+ 1] == 0xA0 {
+      return currentIndex &+ 2
+    }
+
+    if openedStructures.lastIsObject,
+       (expectedTypes.contains(.keyStart) || expectedTypes.contains(.comma)),
+       isIdentifierStart(byte) {
+      let scan = scanUnquotedIdentifier(base: base, count: count, startIndex: currentIndex)
+      if scan.isKey {
+        if !expectedTypes.contains(.keyStart) {
+          processComma(openedStructures.count, formatter, &outputBuffer)
+        }
+        outputBuffer.append(0x22) // '"'
+        outputBuffer.append(base.advanced(by: currentIndex), count: scan.end &- currentIndex)
+        outputBuffer.append(0x22) // '"'
+        expectedTypes = .colon
+      }
+      // Advance past the entire identifier run even when rejected to stay strictly O(N).
+      return scan.end
+    }
+
+    if !openedStructures.lastIsObject, expectedTypes.contains(.comma) {
+      if isNumberTokenStart(base: base, count: count, at: currentIndex, firstByte: byte) {
+        processComma(openedStructures.count, formatter, &outputBuffer)
+        let nextIndex = scanAndAppendNumber(
+          base: base,
+          count: count,
+          startIndex: currentIndex,
+          valueBeingIgnored: &valueBeingIgnored,
+          into: &outputBuffer
+        )
+        expectedTypes = .afterValue
+        return nextIndex
+      }
+      if let literal = matchLiteral(base: base, count: count, at: currentIndex, firstByte: byte) {
+        processComma(openedStructures.count, formatter, &outputBuffer)
+        outputBuffer.append(literal)
+        expectedTypes = .afterValue
+        return currentIndex &+ literal.byteCount
+      }
+      if let nonStandardLength = matchNonStandardNullKeyword(base: base, count: count, at: currentIndex) {
+        processComma(openedStructures.count, formatter, &outputBuffer)
+        outputBuffer.append(.nullLiteral)
+        expectedTypes = .afterValue
+        return currentIndex &+ nonStandardLength
+      }
+      if isIdentifierStart(byte) {
+        // Skip unknown garbage identifier tokens inside arrays in one pass so embedded digits
+        // (e.g. `abc34` in `[12 abc34, 5]`) do not fabricate extra elements.
+        return scanIdentifierEnd(base: base, count: count, from: currentIndex)
+      }
+    }
+
+    return nil
+  }
+
+  /// Cold-path helper completing a truncated object key (`.colon`) or missing value
+  /// after `:` (`.afterColon`) with `: null` or `null`.
+  @inline(never)
+  private static func completeTruncatedObjectMember<F: JSONFormatter>(
+    expectedTypes: ExpectedTokens,
+    formatter: F,
+    into outputBuffer: inout ByteBuffer
+  ) {
+    if expectedTypes == .colon {
+      outputBuffer.append(0x3A) // ':'
+      formatter.appendValueSeparator(to: &outputBuffer)
+    }
+    outputBuffer.append(.nullLiteral)
+  }
+
+  /// Completes any truncated object member or removes a dangling trailing comma at EOF,
+  /// then closes all remaining open containers.
+  @inline(never)
+  private static func finalizeAndCloseOpenStructures<F: JSONFormatter>(
+    openedStructures: inout ContainerStack,
+    expectedTypes: ExpectedTokens,
+    formatter: F,
+    outputBuffer: inout ByteBuffer
+  ) {
+    if !openedStructures.isEmpty {
+      if expectedTypes == .colon || expectedTypes == .afterColon {
+        completeTruncatedObjectMember(expectedTypes: expectedTypes, formatter: formatter, into: &outputBuffer)
+      }
+      else {
+        outputBuffer.removeTrailingComma()
+      }
+    }
+    closeOpenStructures(&openedStructures, formatter, &outputBuffer)
   }
 
   /// Validates that `bytes` is strictly valid RFC 3629 UTF-8 (matching `String(data:encoding:.utf8)`).
