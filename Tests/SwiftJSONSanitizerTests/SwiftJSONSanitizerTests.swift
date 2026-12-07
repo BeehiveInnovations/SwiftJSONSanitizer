@@ -19,6 +19,25 @@ final class SwiftJSONSanitizerTests: XCTestCase {
     return try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
   }
 
+  /// Parses `jsonString` and unwraps the deserialized JSON object as `T`.
+  /// - Parameters:
+  ///   - jsonString: A JSON string (object/array or fragments).
+  ///   - type: The expected Swift representation (e.g., `[String: Any].self` or `[Any].self`).
+  /// - Returns: The parsed JSON value cast to `T`.
+  private func jsonObject<T>(
+    from jsonString: String,
+    as type: T.Type,
+    file: StaticString = #filePath,
+    line: UInt = #line
+  ) throws -> T {
+    return try XCTUnwrap(
+      try jsonObject(from: jsonString) as? T,
+      "Expected \(type) JSON",
+      file: file,
+      line: line
+    )
+  }
+
   func testValidJSON() {
     let input = "{\"key\": [11, 12, 13]}"
     let expected = """
@@ -588,12 +607,7 @@ final class SwiftJSONSanitizerTests: XCTestCase {
     let input = #"{"key":"abc\"#
 
     let sanitized = SwiftJSONSanitizer.sanitize(input, options: .minify)
-
-    let json = try jsonObject(from: sanitized)
-    guard let dict = json as? [String: Any] else {
-      XCTFail("Expected dictionary JSON")
-      return
-    }
+    let dict = try jsonObject(from: sanitized, as: [String: Any].self)
 
     XCTAssertEqual(dict["key"] as? String, "abc\\")
   }
@@ -602,12 +616,7 @@ final class SwiftJSONSanitizerTests: XCTestCase {
     let input = #"["abc\"#
 
     let sanitized = SwiftJSONSanitizer.sanitize(input, options: .minify)
-
-    let json = try jsonObject(from: sanitized)
-    guard let array = json as? [Any] else {
-      XCTFail("Expected array JSON")
-      return
-    }
+    let array = try jsonObject(from: sanitized, as: [Any].self)
 
     XCTAssertEqual(array.count, 1)
     XCTAssertEqual(array.first as? String, "abc\\")
@@ -617,12 +626,7 @@ final class SwiftJSONSanitizerTests: XCTestCase {
     let input = "\u{feff}{\"key\": 1}"
 
     let sanitized = SwiftJSONSanitizer.sanitize(input, options: .minify)
-
-    let json = try jsonObject(from: sanitized)
-    guard let dict = json as? [String: Any] else {
-      XCTFail("Expected dictionary JSON")
-      return
-    }
+    let dict = try jsonObject(from: sanitized, as: [String: Any].self)
 
     XCTAssertEqual(dict["key"] as? Int, 1)
   }
@@ -631,12 +635,7 @@ final class SwiftJSONSanitizerTests: XCTestCase {
     let input = #"{"emoji":"😃"}"#
 
     let sanitized = SwiftJSONSanitizer.sanitize(input, options: .minify)
-
-    let json = try jsonObject(from: sanitized)
-    guard let dict = json as? [String: Any] else {
-      XCTFail("Expected dictionary JSON")
-      return
-    }
+    let dict = try jsonObject(from: sanitized, as: [String: Any].self)
 
     XCTAssertEqual(dict["emoji"] as? String, "😃")
   }
@@ -680,24 +679,251 @@ final class SwiftJSONSanitizerTests: XCTestCase {
       XCTAssertTrue(result.hasSuffix("]"), "Sanitized output should end with ']'")
     }
   }
-  
-  func testPeekString() {
-    let trueStr = "True"
-    let falseStr = "FAlsE"
-    
-    XCTAssertTrue(trueStr.peek(aheadFrom: 0, match: "true"))
-    XCTAssertTrue(trueStr.peek(aheadFrom: 1, match: "RUE"))
-    XCTAssertFalse(trueStr.peek(aheadFrom: -1, match: ""))
-    XCTAssertFalse(trueStr.peek(aheadFrom: 1000, match: ""))
-    XCTAssertTrue(falseStr.peek(aheadFrom: 0, match: "False"))
+
+  // MARK: - Optimization Hazard & Boundary Regression Tests
+
+  func testStringScanningAcrossSIMDChunkBoundariesAndEscapes() throws {
+    // Exercise every offset across the 16-byte SIMD chunk boundary (0...35) with
+    // escaped quotes, escaped backslashes, plain unterminated EOF, and odd/even trailing backslashes.
+    for padLength in 0...35 {
+      let pad = String(repeating: "a", count: padLength)
+      let cases: [(label: String, input: String, expected: String)] = [
+        ("escaped quote", "{\"k\":\"\(pad)\\\"tail\"}", "\(pad)\"tail"),
+        ("escaped backslash", "{\"k\":\"\(pad)\\\\\"}", "\(pad)\\"),
+        ("unterminated plain", "{\"k\":\"\(pad)", pad),
+        ("odd trailing backslash", "{\"k\":\"\(pad)\\", "\(pad)\\"),
+        ("even trailing backslash", "{\"k\":\"\(pad)\\\\", "\(pad)\\"),
+        ("triple trailing backslash", "{\"k\":\"\(pad)\\\\\\", "\(pad)\\\\")
+      ]
+
+      for testCase in cases {
+        let sanitized = SwiftJSONSanitizer.sanitize(testCase.input, options: .minify)
+        let dict = try jsonObject(from: sanitized, as: [String: Any].self)
+        XCTAssertEqual(dict["k"] as? String, testCase.expected, "Failed \(testCase.label) at padLength=\(padLength)")
+      }
+    }
+
+    // Unterminated key ending with a trailing backslash at EOF.
+    let unterminatedKey = #"{"abc\"#
+    XCTAssertEqual(SwiftJSONSanitizer.sanitize(unterminatedKey, options: .minify), #"{"abc\\"}"#)
   }
-  
-  func testPeekNumber() {
-    let invalidNum = "1333.2/"
-    let validNum = "1,2,3"
-    
-    XCTAssertEqual(invalidNum.peekNumber(aheadFrom: 0), 1333.2)
-    XCTAssertEqual(validNum.peekNumber(aheadFrom: 0), 1)
+
+  func testUnicodeComplexScriptsAndZWJEmojiPreserved() throws {
+    let text = "Family: 👨‍👩‍👧‍👦 Flag: 🇦🇪 Wave: 👋🏽 Arabic: مرحبا بالعالم Hebrew: שלום CJK: 日本語中文한국어 Combining: e\u{0301} Quotes: \\\"ok\\\""
+    let input = "{\"text\":\"\(text)\"}"
+    let sanitized = SwiftJSONSanitizer.sanitize(input, options: .minify)
+    let dict = try jsonObject(from: sanitized, as: [String: Any].self)
+    XCTAssertEqual(
+      dict["text"] as? String,
+      "Family: 👨‍👩‍👧‍👦 Flag: 🇦🇪 Wave: 👋🏽 Arabic: مرحبا بالعالم Hebrew: שלום CJK: 日本語中文한국어 Combining: e\u{0301} Quotes: \"ok\""
+    )
+  }
+
+  func testContainerStackAcross64And128BitOverflowBoundaries() throws {
+    // Alternating object/array nesting reaching depth 150 (crossing 64 and 128 bit boundaries),
+    // truncated halfway so auto-closing must pop every level in exact LIFO order.
+    let depth = 150
+    var input = ""
+    var expectedSuffix = ""
+    for level in 0..<depth {
+      if level % 2 == 0 {
+        input += "{\"o\(level)\":"
+        expectedSuffix = "}" + expectedSuffix
+      }
+      else {
+        input += "["
+        expectedSuffix = "]" + expectedSuffix
+      }
+    }
+    input += "42"
+
+    let minified = SwiftJSONSanitizer.sanitize(input, options: .minify)
+    XCTAssertEqual(minified, input + expectedSuffix)
+    _ = try jsonObject(from: minified)
+
+    // Verify prettyPrint indentation transitions cleanly across level 64 -> 65 -> 66 -> 128 -> 129.
+    let pretty = SwiftJSONSanitizer.sanitize(input, options: .prettyPrint)
+    _ = try jsonObject(from: pretty)
+    XCTAssertTrue(pretty.contains("\n" + String(repeating: "  ", count: 64) + "{"))
+    XCTAssertTrue(pretty.contains("\n" + String(repeating: "  ", count: 65) + "]"))
+    XCTAssertTrue(pretty.contains("\n" + String(repeating: "  ", count: 66) + "{"))
+    XCTAssertTrue(pretty.contains("\n" + String(repeating: "  ", count: 128) + "{"))
+    XCTAssertTrue(pretty.contains("\n" + String(repeating: "  ", count: 129) + "]"))
+
+    // Oscillate push/pop across the 64-level boundary to verify overflow bit reuse.
+    var oscInput = ""
+    for i in 0..<63 {
+      oscInput += "{\"k\(i)\":"
+    }
+    // Depth is 63; push/pop alternating object/array groups crossing 64..68 multiple times.
+    oscInput += "[{\"a\":[{\"b\":1}]},[{\"c\":[2]}]]"
+    let oscMinified = SwiftJSONSanitizer.sanitize(oscInput, options: .minify)
+    _ = try jsonObject(from: oscMinified)
+    XCTAssertTrue(oscMinified.hasSuffix(String(repeating: "}", count: 63)))
+  }
+
+  func testFormattingOptionsDimensionCompleteness() {
+    let input = "{\"a\":[1,2,]}"
+
+    // Mutate each Options dimension independently from .prettyPrint and .minify.
+    let onlyIndentDiff = SwiftJSONSanitizer.Options(indentChar: "   ", newLineChar: "\n", valueSeparationChar: " ")
+    XCTAssertEqual(
+      SwiftJSONSanitizer.sanitize(input, options: onlyIndentDiff),
+      "{\n   \"a\": [\n      1,\n      2\n   ]\n}"
+    )
+
+    let onlyNewLineDiff = SwiftJSONSanitizer.Options(indentChar: "  ", newLineChar: "\r\n", valueSeparationChar: " ")
+    XCTAssertEqual(
+      SwiftJSONSanitizer.sanitize(input, options: onlyNewLineDiff),
+      "{\r\n  \"a\": [\r\n    1,\r\n    2\r\n  ]\r\n}"
+    )
+
+    let onlySeparatorDiff = SwiftJSONSanitizer.Options(indentChar: "  ", newLineChar: "\n", valueSeparationChar: "")
+    XCTAssertEqual(
+      SwiftJSONSanitizer.sanitize(input, options: onlySeparatorDiff),
+      "{\n  \"a\":[\n    1,\n    2\n  ]\n}"
+    )
+
+    let minifyWithSeparator = SwiftJSONSanitizer.Options(indentChar: "", newLineChar: "", valueSeparationChar: " ")
+    XCTAssertEqual(
+      SwiftJSONSanitizer.sanitize(input, options: minifyWithSeparator),
+      "{\"a\": [1,2]}"
+    )
+
+    let newLineWithoutIndent = SwiftJSONSanitizer.Options(indentChar: "", newLineChar: "\n", valueSeparationChar: " ")
+    XCTAssertEqual(
+      SwiftJSONSanitizer.sanitize(input, options: newLineWithoutIndent),
+      "{\n\"a\": [\n1,\n2\n]\n}"
+    )
+
+    // Non-uniform multi-byte ASCII and Unicode indents (general formatter path).
+    let nonUniform = SwiftJSONSanitizer.Options(indentChar: "-> ", newLineChar: "\n", valueSeparationChar: " ")
+    XCTAssertEqual(
+      SwiftJSONSanitizer.sanitize("{\"a\":{\"b\":1}}", options: nonUniform),
+      "{\n-> \"a\": {\n-> -> \"b\": 1\n-> }\n}"
+    )
+
+    let unicodeIndent = SwiftJSONSanitizer.Options(indentChar: "· ", newLineChar: "\n", valueSeparationChar: " ")
+    XCTAssertEqual(
+      SwiftJSONSanitizer.sanitize("{\"a\":{\"b\":1}}", options: unicodeIndent),
+      "{\n· \"a\": {\n· · \"b\": 1\n· }\n}"
+    )
+  }
+
+  func testDataAPIsAndUTF8ValidationParity() throws {
+    // Valid boundary cases must match String(data:encoding:.utf8) -> sanitize.
+    let validPayloads: [Data] = [
+      Data(),
+      Data("{}".utf8),
+      Data("{\"empty\":\"\"}".utf8),
+      Data("\u{feff}".utf8),
+      Data("\u{feff}{\"bom\":true}".utf8),
+      Data("\u{feff}\u{feff}{\"double_bom\":1}".utf8),
+      Data("{\"nul\":\"a\0b\"}".utf8),
+      // Exact UTF-8 code point boundaries: U+0080, U+07FF, U+0800, U+D7FF, U+E000, U+FFFF, U+10000, U+10FFFF
+      Data("{\"b\":\"\u{0080}\u{07FF}\u{0800}\u{D7FF}\u{E000}\u{FFFF}\u{10000}\u{10FFFF}\"}".utf8),
+      // Non-ASCII after > 16 ASCII bytes (tests SIMD ASCII fast-skip into multi-byte loop).
+      Data("{\"long_ascii_prefix_1234567890\":\"日本語🚀العربية\"}".utf8)
+    ]
+
+    for payload in validPayloads {
+      let expectedString = SwiftJSONSanitizer.sanitize(try XCTUnwrap(String(data: payload, encoding: .utf8)), options: .minify)
+      XCTAssertEqual(SwiftJSONSanitizer.sanitize(payload, options: .minify), expectedString)
+      let dataResult = try XCTUnwrap(SwiftJSONSanitizer.sanitizeData(payload, options: .minify))
+      XCTAssertEqual(String(data: dataResult, encoding: .utf8), expectedString)
+    }
+
+    // Invalid UTF-8 sequences must return nil (matching String(data:encoding:.utf8) == nil).
+    let invalidSequences: [[UInt8]] = [
+      [0x80],                               // lone continuation
+      [0xBF],                               // lone continuation
+      [0xC0, 0x80],                         // overlong 2-byte NUL
+      [0xC1, 0xBF],                         // overlong 2-byte
+      [0xC2],                               // truncated 2-byte
+      [0xC2, 0x7F],                         // bad continuation
+      [0xE0, 0x80, 0x80],                   // overlong 3-byte
+      [0xE0, 0x9F, 0xBF],                   // overlong 3-byte boundary
+      [0xE0, 0xA0],                         // truncated 3-byte
+      [0xED, 0xA0, 0x80],                   // UTF-16 high surrogate U+D800
+      [0xED, 0xBF, 0xBF],                   // UTF-16 low surrogate U+DFFF
+      [0xF0, 0x80, 0x80, 0x80],             // overlong 4-byte
+      [0xF0, 0x8F, 0xBF, 0xBF],             // overlong 4-byte boundary
+      [0xF0, 0x90, 0x80],                   // truncated 4-byte
+      [0xF4, 0x90, 0x80, 0x80],             // > U+10FFFF
+      [0xF5, 0x80, 0x80, 0x80],             // invalid lead byte
+      [0xFE],                               // invalid lead byte
+      [0xFF]                                // invalid lead byte
+    ]
+
+    for invalid in invalidSequences {
+      for prefixLen in [0, 7, 16, 19] {
+        var bytes = [UInt8](repeating: 0x61, count: prefixLen) // 'a'
+        bytes.append(contentsOf: invalid)
+        let data = Data(bytes)
+        XCTAssertNil(String(data: data, encoding: .utf8))
+        XCTAssertNil(SwiftJSONSanitizer.sanitize(data, options: .minify))
+        XCTAssertNil(SwiftJSONSanitizer.sanitizeData(data, options: .minify))
+      }
+    }
+
+    // Exercise ByteBuffer.makeData() slack-trimming path (large whitespace-heavy input minified).
+    let paddedWhitespace = "{" + String(repeating: " ", count: 20_000) + "\"k\":1" + String(repeating: " ", count: 20_000) + "}"
+    let paddedData = Data(paddedWhitespace.utf8)
+    let minifiedData = try XCTUnwrap(SwiftJSONSanitizer.sanitizeData(paddedData, options: .minify))
+    XCTAssertEqual(String(data: minifiedData, encoding: .utf8), "{\"k\":1}")
+  }
+
+  func testBridgedNSStringInputAndOptions() {
+    let bridgedInput = NSString(string: "{\"k\":\"v\"") as String
+    let bridgedIndent = NSString(string: "    ") as String
+    let bridgedNewLine = NSString(string: "\r\n") as String
+    let bridgedSep = NSString(string: " ") as String
+    let opts = SwiftJSONSanitizer.Options(indentChar: bridgedIndent, newLineChar: bridgedNewLine, valueSeparationChar: bridgedSep)
+    XCTAssertEqual(
+      SwiftJSONSanitizer.sanitize(bridgedInput, options: opts),
+      "{\r\n    \"k\": \"v\"\r\n}"
+    )
+  }
+
+  func testConcurrentSanitizationThreadSafety() {
+    let input = "{\"a\":[1,2,3,\"hello \\\"world\\\"\"],\"b\":TRUE"
+    let expectedMinify = "{\"a\":[1,2,3,\"hello \\\"world\\\"\"],\"b\":true}"
+    let expectedPretty = "{\n  \"a\": [\n    1,\n    2,\n    3,\n    \"hello \\\"world\\\"\"\n  ],\n  \"b\": true\n}"
+    let customOpts = SwiftJSONSanitizer.Options(indentChar: "\t", newLineChar: "\n", valueSeparationChar: "")
+    let expectedCustom = "{\n\t\"a\":[\n\t\t1,\n\t\t2,\n\t\t3,\n\t\t\"hello \\\"world\\\"\"\n\t],\n\t\"b\":true\n}"
+    let inputData = Data(input.utf8)
+
+    DispatchQueue.concurrentPerform(iterations: 64) { index in
+      switch index % 4 {
+        case 0:
+          XCTAssertEqual(SwiftJSONSanitizer.sanitize(input, options: .minify), expectedMinify)
+        case 1:
+          XCTAssertEqual(SwiftJSONSanitizer.sanitize(input, options: .prettyPrint), expectedPretty)
+        case 2:
+          XCTAssertEqual(SwiftJSONSanitizer.sanitize(input, options: customOpts), expectedCustom)
+        default:
+          let dataOut = SwiftJSONSanitizer.sanitizeData(inputData, options: .minify)
+          XCTAssertEqual(dataOut.flatMap { String(data: $0, encoding: .utf8) }, expectedMinify)
+      }
+    }
+  }
+
+  func testLiteralAndEmptyInputBoundaryCases() {
+    // Empty and whitespace-only inputs synthesize an empty object.
+    XCTAssertEqual(SwiftJSONSanitizer.sanitize("", options: .minify), "{}")
+    XCTAssertEqual(SwiftJSONSanitizer.sanitize("  \n\t ", options: .minify), "{}")
+    XCTAssertEqual(SwiftJSONSanitizer.sanitize("", options: .prettyPrint), "{\n  \n}")
+
+    // Truncated keyword literals at EOF fall back to null.
+    XCTAssertEqual(SwiftJSONSanitizer.sanitize("{\"a\":tru", options: .minify), "{\"a\":null}")
+    XCTAssertEqual(SwiftJSONSanitizer.sanitize("{\"a\":fals", options: .minify), "{\"a\":null}")
+    XCTAssertEqual(SwiftJSONSanitizer.sanitize("{\"a\":nul", options: .minify), "{\"a\":null}")
+
+    // Ignored array value skips internal commas before non-values, then resumes on literals and numbers.
+    XCTAssertEqual(
+      SwiftJSONSanitizer.sanitize("{\"items\":[<html>a, notAValue</html>,FALSE,<html>b</html>,NULL,<html>c</html>,-5,<html>d</html>,.5]}", options: .minify),
+      "{\"items\":[null,false,null,null,null,-5,null,.5]}"
+    )
   }
 }
 

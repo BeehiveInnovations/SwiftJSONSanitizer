@@ -8,1653 +8,1162 @@ import Foundation
 
 /// Sanitizes and formats malformed JSON (missing closing brackets / braces etc).
 public struct SwiftJSONSanitizer {
-  
-  /// Configuration options for formatting JSON output
+
+  /// Configuration options for formatting JSON output.
   public struct Options: Sendable {
-    /// Character string used for indentation when formatting JSON
+    /// Character string used for indentation when formatting JSON.
     let indentChar: String
-    /// Character string used for line breaks when formatting JSON
+    /// Character string used for line breaks when formatting JSON.
     let newLineChar: String
-    /// Character string used for separating key-value pairs when formatting JSON
+    /// Character string used for separating key-value pairs when formatting JSON.
     let valueSeparationChar: String
-    
-    /// Default pretty print options with standard JSON indentation
+
+    /// Default pretty print options with standard JSON indentation.
     public static let prettyPrint = Options(indentChar: "  ", newLineChar: "\n", valueSeparationChar: " ")
-    
-    /// Default minify options to eliminate unnecessary whitespace
+
+    /// Default minify options to eliminate unnecessary whitespace.
     public static let minify = Options(indentChar: "", newLineChar: "", valueSeparationChar: "")
-    
+
     /// Initializes a new `Options` instance with specified formatting characters.
     /// - Parameters:
-    ///   - indent: String to use for indentation.
-    ///   - newLine: String to use for new lines.
-    ///   - separator: String to use for separating values.
+    ///   - indentChar: String to use for indentation.
+    ///   - newLineChar: String to use for new lines.
+    ///   - valueSeparationChar: String to use for separating values.
     public init(indentChar: String, newLineChar: String, valueSeparationChar: String) {
       self.indentChar = indentChar
       self.newLineChar = newLineChar
       self.valueSeparationChar = valueSeparationChar
     }
   }
-  
-  /// Represents the expected type of the next JSON token
-  private enum ExpectedType {
-    /// Expecting `{`
-    case objectStart
-    /// Expecting `}`
-    case objectEnd
-    /// Expecting `[`
-    case arrayStart
-    /// Expecting `]`
-    case arrayEnd
-    /// Expecting `"` after a `{` or `[`
-    case keyStart
-    /// Expecting a `"` after a `.keyStart` found
-    case keyEnd
-    /// Expecting a `:` after a `.keyEnd`
-    case colon
-    /// Expecting `"` to mark the start of a string value
-    case valueStringStart
-    /// Expecting a `"` to find the end of the string value
-    case valueStringEnd
-    /// Expecting a number to mark the start of a number value or its continuation
-    case valueNumber
-    /// Expecting a boolean `t` or `f` to mark the start of a boolean word `true` or `false`
-    case valueBoolean
-    /// Expecting a `null` word
-    case valueNull
-    /// Expecting a `,` after a value ends
-    case comma
-    /// Expecting a double quotation mark
-    case doubleQuotes
-    
-    func char() -> Character {
-      switch self {
-        case .objectStart:
-          "{"
-        case .objectEnd:
-          "}"
-        case .arrayStart:
-          "["
-        case .arrayEnd:
-          "]"
-        case .colon:
-          ":"
-        case .valueNumber:
-          fatalError()
-        case .valueBoolean:
-          fatalError()
-        case .valueNull:
-          fatalError()
-        case .comma:
-          ","
-        case .keyStart, .keyEnd, .valueStringStart, .valueStringEnd, .doubleQuotes:
-          "\""
-      }
-    }
-    
-    static var allValueTypes: Set<ExpectedType> {
-      return [.valueStringStart, .valueNumber, .valueBoolean, .valueNull]
-    }
-  }
-  
-  /// Fast bitmask-based OptionSet for expected tokens (performance optimization)
+
+  /// Bitmask-based set of expected next JSON tokens during byte-level scanning.
   private struct ExpectedTokens: OptionSet {
     let rawValue: UInt16
-    
-    static let objectStart      = ExpectedTokens(rawValue: 1 << 0)  // {
-    static let objectEnd        = ExpectedTokens(rawValue: 1 << 1)  // }
-    static let arrayStart       = ExpectedTokens(rawValue: 1 << 2)  // [
-    static let arrayEnd         = ExpectedTokens(rawValue: 1 << 3)  // ]
-    static let keyStart         = ExpectedTokens(rawValue: 1 << 4)  // " (key start)
-    static let keyEnd           = ExpectedTokens(rawValue: 1 << 5)  // " (key end)
-    static let colon            = ExpectedTokens(rawValue: 1 << 6)  // :
-    static let valueStringStart = ExpectedTokens(rawValue: 1 << 7)  // " (value start)
-    static let valueStringEnd   = ExpectedTokens(rawValue: 1 << 8)  // " (value end)
-    static let valueNumber      = ExpectedTokens(rawValue: 1 << 9)  // number
-    static let valueBoolean     = ExpectedTokens(rawValue: 1 << 10) // true/false
-    static let valueNull        = ExpectedTokens(rawValue: 1 << 11) // null
-    static let comma            = ExpectedTokens(rawValue: 1 << 12) // ,
-    static let doubleQuotes     = ExpectedTokens(rawValue: 1 << 13) // "
-    
-    static let allValueTypes: ExpectedTokens = [.valueStringStart, .valueNumber, .valueBoolean, .valueNull]
-  }
-  
-  /// Pre-computed indentation cache for performance optimization
-  private struct IndentationCache {
-    private let newLineBytes: [UInt8]
-    private let indentBytes: [UInt8]
-    private let cache: [[UInt8]]
-    private let maxDepth: Int
-    
-    init(indentBytes: [UInt8], newLineBytes: [UInt8], maxDepth: Int = 64) {
-      self.indentBytes = indentBytes
-      self.newLineBytes = newLineBytes
-      self.maxDepth = maxDepth
-      
-      // Pre-compute indentation for up to maxDepth levels
-      var cache: [[UInt8]] = []
-      cache.reserveCapacity(maxDepth + 1)
-      
-      // Level 0: just newline
-      cache.append(newLineBytes)
-      
-      // Levels 1 to maxDepth: newline + repeated indentation
-      for level in 1...maxDepth {
-        var levelBytes = newLineBytes
-        for _ in 0..<level {
-          levelBytes.append(contentsOf: indentBytes)
-        }
-        cache.append(levelBytes)
-      }
-      
-      self.cache = cache
-    }
-    
-    func getIndentation(level: Int) -> [UInt8] {
-      if level < cache.count {
-        return cache[level]
-      } else {
-        // Fallback for very deep nesting beyond cache
-        var result = newLineBytes
-        for _ in 0..<level {
-          result.append(contentsOf: indentBytes)
-        }
-        return result
-      }
-    }
-    
-    func getNewLine() -> [UInt8] {
-      return newLineBytes
-    }
-  }
 
-  /// Precomputed UTF-8 formatting bytes and indentation cache for a given `Options`.
-  ///
-  /// Notes:
-  /// - Uses shared static caches for common formats (e.g. `.prettyPrint`) to avoid per-call allocations.
-  private struct FormattingBytes {
-    let valueSeparationBytes: [UInt8]
-    let indentCache: IndentationCache
-  }
+    static let containerStart   = ExpectedTokens(rawValue: 1 << 0) // '{' or '['
+    static let objectEnd        = ExpectedTokens(rawValue: 1 << 1) // '}'
+    static let arrayEnd         = ExpectedTokens(rawValue: 1 << 2) // ']'
+    static let keyStart         = ExpectedTokens(rawValue: 1 << 3) // '"' (key start)
+    static let colon            = ExpectedTokens(rawValue: 1 << 4) // ':'
+    static let valueStringStart = ExpectedTokens(rawValue: 1 << 5) // '"' (value start)
+    static let valueNumber      = ExpectedTokens(rawValue: 1 << 6) // number
+    static let valueBoolean     = ExpectedTokens(rawValue: 1 << 7) // true / false
+    static let valueNull        = ExpectedTokens(rawValue: 1 << 8) // null
+    static let comma            = ExpectedTokens(rawValue: 1 << 9) // ','
 
-  private static let cachedPrettyValueSeparationBytes = Array(Options.prettyPrint.valueSeparationChar.utf8)
-  private static let cachedPrettyIndentBytes = Array(Options.prettyPrint.indentChar.utf8)
-  private static let cachedPrettyNewLineBytes = Array(Options.prettyPrint.newLineChar.utf8)
-  private static let cachedPrettyIndentCache = IndentationCache(
-    indentBytes: cachedPrettyIndentBytes,
-    newLineBytes: cachedPrettyNewLineBytes
-  )
-
-  private static let cachedEmptyIndentCache = IndentationCache(indentBytes: [], newLineBytes: [])
-
-  /// Returns byte-level formatting state derived from `options`.
-  ///
-  /// - Parameter options: Formatting options for output JSON.
-  /// - Returns: UTF-8 bytes for value separation and a (possibly shared) indentation cache.
-  private static func formattingBytes(for options: Options) -> FormattingBytes {
-    if options.indentChar == Options.prettyPrint.indentChar,
-       options.newLineChar == Options.prettyPrint.newLineChar,
-       options.valueSeparationChar == Options.prettyPrint.valueSeparationChar {
-      return FormattingBytes(
-        valueSeparationBytes: cachedPrettyValueSeparationBytes,
-        indentCache: cachedPrettyIndentCache
-      )
-    }
-
-    if options.indentChar.isEmpty, options.newLineChar.isEmpty {
-      if options.valueSeparationChar.isEmpty {
-        return FormattingBytes(valueSeparationBytes: [], indentCache: cachedEmptyIndentCache)
-      }
-
-      return FormattingBytes(
-        valueSeparationBytes: Array(options.valueSeparationChar.utf8),
-        indentCache: cachedEmptyIndentCache
-      )
-    }
-
-    let indentBytes = Array(options.indentChar.utf8)
-    let newLineBytes = Array(options.newLineChar.utf8)
-    let valueSeparationBytes = Array(options.valueSeparationChar.utf8)
-
-    return FormattingBytes(
-      valueSeparationBytes: valueSeparationBytes,
-      indentCache: IndentationCache(indentBytes: indentBytes, newLineBytes: newLineBytes)
+    static let allValueTypes: ExpectedTokens = ExpectedTokens(
+      rawValue: valueStringStart.rawValue | valueNumber.rawValue | valueBoolean.rawValue | valueNull.rawValue
+    )
+    static let afterColon: ExpectedTokens = ExpectedTokens(
+      rawValue: allValueTypes.rawValue | containerStart.rawValue
+    )
+    static let arrayElement: ExpectedTokens = ExpectedTokens(
+      rawValue: allValueTypes.rawValue | containerStart.rawValue | arrayEnd.rawValue
+    )
+    static let afterValue: ExpectedTokens = ExpectedTokens(
+      rawValue: comma.rawValue | objectEnd.rawValue | arrayEnd.rawValue
+    )
+    static let numberContinuation: ExpectedTokens = ExpectedTokens(
+      rawValue: valueNumber.rawValue | afterValue.rawValue
+    )
+    static let objectStart: ExpectedTokens = ExpectedTokens(
+      rawValue: keyStart.rawValue | objectEnd.rawValue
     )
   }
-  
-  /// Sanitizes and formats the input JSON string using optimized byte-level processing
-  /// - Parameters:
-  ///   - json: The input JSON string, potentially malformed
-  ///   - options: Formatting options (default is .prettyPrint)
-  /// - Returns: A sanitized and formatted JSON string
-  public static func sanitize(_ json: String, options: Options = .prettyPrint) -> String {
-    // Zero-copy UTF-8 processing
-    var mutableJson = json
-    return mutableJson.withUTF8 { buffer in
-      sanitizeBytesUnsafe(buffer, options: options)
+
+  /// Recognizable ASCII case-insensitive JSON keyword literals.
+  private enum JSONLiteral {
+    case trueLiteral
+    case falseLiteral
+    case nullLiteral
+
+    /// Expected token class required to accept this literal as a JSON value.
+    @inline(__always)
+    var expectedToken: ExpectedTokens {
+      switch self {
+        case .trueLiteral, .falseLiteral:
+          return .valueBoolean
+        case .nullLiteral:
+          return .valueNull
+      }
+    }
+
+    /// Number of ASCII bytes consumed by this literal in the input stream.
+    @inline(__always)
+    var byteCount: Int {
+      switch self {
+        case .trueLiteral, .nullLiteral:
+          return 4
+        case .falseLiteral:
+          return 5
+      }
     }
   }
 
-  /// Zero-copy sanitization using UnsafeBufferPointer
-  private static func sanitizeBytesUnsafe(_ bytes: UnsafeBufferPointer<UInt8>, options: Options) -> String {
-    var outputBuffer = ContiguousArray<UInt8>()
-    outputBuffer.reserveCapacity(bytes.count + (bytes.count / 2)) // Reserve extra space for formatting
-    
-    var indentLevel = 0
-    var currentIndex = 0
-    
-    /// Flag set when we're escaping an encountered `\` character within a key / value
-    var escaping = false
-    
-    /// Flag set when we've encountered a key and are now looking for a valid value type
+  /// Non-copyable raw byte buffer eliminating CoW uniqueness checks and ARC traffic
+  /// during byte-level sanitization.
+  private struct ByteBuffer: ~Copyable {
+    private var storage: UnsafeMutablePointer<UInt8>
+    private(set) var count: Int = 0
+    private var capacity: Int
+
+    init(initialCapacity: Int) {
+      let cap = max(64, initialCapacity)
+      self.storage = .allocate(capacity: cap)
+      self.capacity = cap
+    }
+
+    deinit {
+      storage.deallocate()
+    }
+
+    @inline(__always)
+    private mutating func ensureCapacity(for additional: Int) {
+      if additional > capacity &- count {
+        grow(forAdditional: additional)
+      }
+    }
+
+    @inline(never)
+    private mutating func grow(forAdditional additional: Int) {
+      let (minimumCapacity, overflow) = count.addingReportingOverflow(additional)
+      let targetCapacity = overflow ? Int.max : minimumCapacity
+      var newCapacity = capacity
+      while newCapacity < targetCapacity {
+        let doubled = newCapacity &* 2
+        if doubled <= newCapacity {
+          newCapacity = targetCapacity
+          break
+        }
+        newCapacity = doubled
+      }
+
+      let newStorage = UnsafeMutablePointer<UInt8>.allocate(capacity: newCapacity)
+      if count > 0 {
+        newStorage.initialize(from: storage, count: count)
+      }
+      storage.deallocate()
+      storage = newStorage
+      capacity = newCapacity
+    }
+
+    @inline(__always)
+    mutating func append(_ byte: UInt8) {
+      if count == capacity {
+        grow(forAdditional: 1)
+      }
+      storage[count] = byte
+      count &+= 1
+    }
+
+    @inline(__always)
+    mutating func append(_ bytes: UnsafePointer<UInt8>, count addCount: Int) {
+      guard addCount > 0 else {
+        return
+      }
+      ensureCapacity(for: addCount)
+      let dest = storage.advanced(by: count)
+      if addCount <= 16 {
+        // Inline small copies with overlapping power-of-two loads/stores to avoid PLT memcpy calls.
+        let rawDest = UnsafeMutableRawPointer(dest)
+        let rawSrc = UnsafeRawPointer(bytes)
+        if addCount >= 8 {
+          rawDest.copyMemory(from: rawSrc, byteCount: 8)
+          let tail = addCount &- 8
+          rawDest.advanced(by: tail).copyMemory(from: rawSrc.advanced(by: tail), byteCount: 8)
+        }
+        else if addCount >= 4 {
+          rawDest.copyMemory(from: rawSrc, byteCount: 4)
+          let tail = addCount &- 4
+          rawDest.advanced(by: tail).copyMemory(from: rawSrc.advanced(by: tail), byteCount: 4)
+        }
+        else if addCount >= 2 {
+          rawDest.copyMemory(from: rawSrc, byteCount: 2)
+          dest[addCount &- 1] = bytes[addCount &- 1]
+        }
+        else {
+          dest[0] = bytes[0]
+        }
+      }
+      else {
+        dest.initialize(from: bytes, count: addCount)
+      }
+      count &+= addCount
+    }
+
+    @inline(__always)
+    mutating func appendRepeated(_ byte: UInt8, count repeatCount: Int) {
+      guard repeatCount > 0 else {
+        return
+      }
+      ensureCapacity(for: repeatCount)
+      storage.advanced(by: count).initialize(repeating: byte, count: repeatCount)
+      count &+= repeatCount
+    }
+
+    @inline(__always)
+    mutating func append(_ literal: JSONLiteral) {
+      switch literal {
+        case .nullLiteral:
+          ensureCapacity(for: 4)
+          storage[count] = 0x6E      // 'n'
+          storage[count &+ 1] = 0x75 // 'u'
+          storage[count &+ 2] = 0x6C // 'l'
+          storage[count &+ 3] = 0x6C // 'l'
+          count &+= 4
+
+        case .trueLiteral:
+          ensureCapacity(for: 4)
+          storage[count] = 0x74      // 't'
+          storage[count &+ 1] = 0x72 // 'r'
+          storage[count &+ 2] = 0x75 // 'u'
+          storage[count &+ 3] = 0x65 // 'e'
+          count &+= 4
+
+        case .falseLiteral:
+          ensureCapacity(for: 5)
+          storage[count] = 0x66      // 'f'
+          storage[count &+ 1] = 0x61 // 'a'
+          storage[count &+ 2] = 0x6C // 'l'
+          storage[count &+ 3] = 0x73 // 's'
+          storage[count &+ 4] = 0x65 // 'e'
+          count &+= 5
+      }
+    }
+
+    /// Removes a trailing comma and any trailing whitespace surrounding it in-place.
+    @inline(__always)
+    mutating func removeTrailingComma() {
+      var index = count &- 1
+      while index >= 0 {
+        let byte = storage[index]
+        if !SwiftJSONSanitizer.isWhitespace(byte) {
+          if byte == 0x2C { // ','
+            var newCount = index
+            while newCount > 0, SwiftJSONSanitizer.isWhitespace(storage[newCount &- 1]) {
+              newCount &-= 1
+            }
+            count = newCount
+          }
+          return
+        }
+        index &-= 1
+      }
+    }
+
+    /// Decodes the accumulated UTF-8 bytes into a `String`.
+    func makeString() -> String {
+      return String(decoding: UnsafeBufferPointer(start: storage, count: count), as: UTF8.self)
+    }
+
+    /// Transfers or copies the accumulated UTF-8 bytes into a `Data` instance.
+    ///
+    /// Transfers ownership zero-copy when unused slack is small; copies to a tight buffer
+    /// when excess capacity is large so callers do not retain oversized allocations.
+    consuming func makeData() -> Data {
+      let ptr = storage
+      let finalCount = count
+      let finalCapacity = capacity
+      discard self
+
+      if finalCount == 0 {
+        ptr.deallocate()
+        return Data()
+      }
+      let slack = finalCapacity &- finalCount
+      if slack > 4096 && finalCapacity > finalCount &* 2 {
+        let copied = Data(bytes: ptr, count: finalCount)
+        ptr.deallocate()
+        return copied
+      }
+      return Data(bytesNoCopy: ptr, count: finalCount, deallocator: .custom { rawPtr, _ in
+        rawPtr.deallocate()
+      })
+    }
+  }
+
+  /// Compact 1-bit-per-level stack of open JSON containers (`true` = `{`, `false` = `[`).
+  ///
+  /// Stores up to 64 nesting levels inline in a single `UInt64` with zero heap allocations
+  /// and spills seamlessly into an overflow array for deeper nesting.
+  private struct ContainerStack {
+    private var inlineBits: UInt64 = 0
+    private var overflowWords: [UInt64] = []
+    private(set) var count: Int = 0
+
+    @inline(__always)
+    var isEmpty: Bool {
+      return count == 0
+    }
+
+    @inline(__always)
+    var lastIsObject: Bool {
+      guard count > 0 else {
+        return false
+      }
+      return bit(at: count &- 1)
+    }
+
+    @inline(__always)
+    private func bit(at index: Int) -> Bool {
+      if index < 64 {
+        return ((inlineBits &>> index) & 1) != 0
+      }
+      let overflowIndex = index &- 64
+      let wordIndex = overflowIndex &>> 6
+      let bitIndex = overflowIndex & 63
+      return ((overflowWords[wordIndex] &>> bitIndex) & 1) != 0
+    }
+
+    @inline(__always)
+    mutating func push(isObject: Bool) {
+      let index = count
+      if index < 64 {
+        let mask = UInt64(1) &<< index
+        if isObject {
+          inlineBits |= mask
+        }
+        else {
+          inlineBits &= ~mask
+        }
+      }
+      else {
+        pushOverflow(index: index &- 64, isObject: isObject)
+      }
+      count = index &+ 1
+    }
+
+    @inline(never)
+    private mutating func pushOverflow(index overflowIndex: Int, isObject: Bool) {
+      let wordIndex = overflowIndex &>> 6
+      let bitIndex = overflowIndex & 63
+      if wordIndex >= overflowWords.count {
+        overflowWords.append(0)
+      }
+      let mask = UInt64(1) &<< bitIndex
+      if isObject {
+        overflowWords[wordIndex] |= mask
+      }
+      else {
+        overflowWords[wordIndex] &= ~mask
+      }
+    }
+
+    @inline(__always)
+    mutating func popIsObject() -> Bool {
+      guard count > 0 else {
+        assertionFailure("ContainerStack.popIsObject called on empty stack")
+        return false
+      }
+      let index = count &- 1
+      count = index
+      return bit(at: index)
+    }
+  }
+
+  /// Immutable flat buffer holding `"\n"` followed by 128 ASCII spaces for `.prettyPrint`
+  /// indentation levels `0...64` without per-level array allocations or ARC traffic.
+  private static let prettyIndentPrefix: ContiguousArray<UInt8> = {
+    var bytes = ContiguousArray<UInt8>()
+    bytes.reserveCapacity(1 + 64 * 2)
+    bytes.append(0x0A) // '\n'
+    for _ in 0..<(64 * 2) {
+      bytes.append(0x20) // ' '
+    }
+    return bytes
+  }()
+
+  /// Compile-time-specializable formatting interface so `.minify`, `.prettyPrint`, and custom
+  /// `Options` share a single sanitizer implementation without runtime enum switching or ARC.
+  private protocol JSONFormatter {
+    func appendValueSeparator(to buffer: inout ByteBuffer)
+    func appendIndentation(level: Int, to buffer: inout ByteBuffer)
+  }
+
+  /// Zero-cost formatter for `.minify` (empty indent, newline, and value separator).
+  private struct MinifyFormatter: JSONFormatter {
+    @inline(__always)
+    func appendValueSeparator(to buffer: inout ByteBuffer) {}
+
+    @inline(__always)
+    func appendIndentation(level: Int, to buffer: inout ByteBuffer) {}
+  }
+
+  /// Zero-allocation formatter for `.prettyPrint` (`"  "`, `"\n"`, `" "`).
+  private struct PrettyPrintFormatter: JSONFormatter {
+    let prefixBase: UnsafePointer<UInt8>
+
+    @inline(__always)
+    func appendValueSeparator(to buffer: inout ByteBuffer) {
+      buffer.append(0x20) // ' '
+    }
+
+    @inline(__always)
+    func appendIndentation(level: Int, to buffer: inout ByteBuffer) {
+      if level <= 64 {
+        buffer.append(prefixBase, count: 1 &+ (level &<< 1))
+      }
+      else {
+        buffer.append(0x0A) // '\n'
+        buffer.appendRepeated(0x20, count: level &<< 1)
+      }
+    }
+  }
+
+  /// Zero-ARC formatter for custom `Options`, borrowing UTF-8 bytes directly from `Options`.
+  private struct CustomFormatter: JSONFormatter {
+    let newLine: UnsafeBufferPointer<UInt8>
+    let indent: UnsafeBufferPointer<UInt8>
+    let valueSep: UnsafeBufferPointer<UInt8>
+    let uniformIndentByte: UInt8
+    let isUniformIndent: Bool
+
+    init(
+      newLine: UnsafeBufferPointer<UInt8>,
+      indent: UnsafeBufferPointer<UInt8>,
+      valueSep: UnsafeBufferPointer<UInt8>
+    ) {
+      self.newLine = newLine
+      self.indent = indent
+      self.valueSep = valueSep
+
+      if let first = indent.first {
+        var allSame = true
+        for index in 1..<indent.count {
+          if indent[index] != first {
+            allSame = false
+            break
+          }
+        }
+        self.uniformIndentByte = first
+        self.isUniformIndent = allSame
+      }
+      else {
+        self.uniformIndentByte = 0
+        self.isUniformIndent = true
+      }
+    }
+
+    @inline(__always)
+    func appendValueSeparator(to buffer: inout ByteBuffer) {
+      if let base = valueSep.baseAddress, valueSep.count > 0 {
+        buffer.append(base, count: valueSep.count)
+      }
+    }
+
+    @inline(__always)
+    func appendIndentation(level: Int, to buffer: inout ByteBuffer) {
+      if let base = newLine.baseAddress, newLine.count > 0 {
+        buffer.append(base, count: newLine.count)
+      }
+      if level > 0, indent.count > 0 {
+        if isUniformIndent {
+          buffer.appendRepeated(uniformIndentByte, count: level * indent.count)
+        }
+        else if let base = indent.baseAddress {
+          for _ in 0..<level {
+            buffer.append(base, count: indent.count)
+          }
+        }
+      }
+    }
+  }
+
+  /// Sanitizes and formats the input JSON string using optimized byte-level processing.
+  /// - Parameters:
+  ///   - json: The input JSON string, potentially malformed.
+  ///   - options: Formatting options (default is `.prettyPrint`).
+  /// - Returns: A sanitized and formatted JSON string.
+  public static func sanitize(_ json: String, options: Options = .prettyPrint) -> String {
+    return withBorrowedUTF8(json) { buffer in
+      sanitizeToBuffer(buffer, options: options).makeString()
+    }
+  }
+
+  /// Sanitizes and formats the input UTF-8 JSON data into a string.
+  /// - Parameters:
+  ///   - data: The input JSON data, potentially malformed.
+  ///   - options: Formatting options (default is `.prettyPrint`).
+  /// - Returns: A sanitized and formatted JSON string, or `nil` if `data` is not valid UTF-8.
+  public static func sanitize(_ data: Data, options: Options = .prettyPrint) -> String? {
+    return withSanitizedUTF8(data, options: options) { buffer in
+      buffer.makeString()
+    }
+  }
+
+  /// Sanitizes and formats the input UTF-8 JSON data into UTF-8 data.
+  /// - Parameters:
+  ///   - data: The input JSON data, potentially malformed.
+  ///   - options: Formatting options (default is `.prettyPrint`).
+  /// - Returns: Sanitized and formatted JSON data, or `nil` if `data` is not valid UTF-8.
+  public static func sanitizeData(_ data: Data, options: Options = .prettyPrint) -> Data? {
+    return withSanitizedUTF8(data, options: options) { buffer in
+      buffer.makeData()
+    }
+  }
+
+  /// Validates `data` as strict UTF-8, sanitizes its bytes into a `ByteBuffer`, and hands
+  /// ownership of that buffer to `body`. Returns `nil` when `data` is not valid UTF-8.
+  @inline(__always)
+  private static func withSanitizedUTF8<R>(
+    _ data: Data,
+    options: Options,
+    _ body: (consuming ByteBuffer) -> R
+  ) -> R? {
+    return data.withUnsafeBytes { rawBuffer in
+      let bytes = rawBuffer.bindMemory(to: UInt8.self)
+      guard isValidUTF8(bytes) else {
+        return nil
+      }
+      // Match Foundation's String(data:encoding:.utf8), which strips one leading UTF-8 BOM.
+      let decodedBytes: UnsafeBufferPointer<UInt8>
+      if let base = bytes.baseAddress, hasUTF8BOM(base: base, count: bytes.count) {
+        decodedBytes = UnsafeBufferPointer(start: base.advanced(by: 3), count: bytes.count &- 3)
+      }
+      else {
+        decodedBytes = bytes
+      }
+      return body(sanitizeToBuffer(decodedBytes, options: options))
+    }
+  }
+
+  private static func withBorrowedUTF8<R>(_ string: String, _ body: (UnsafeBufferPointer<UInt8>) -> R) -> R {
+    if let result = string.utf8.withContiguousStorageIfAvailable(body) {
+      return result
+    }
+    var copy = string
+    return copy.withUTF8(body)
+  }
+
+  /// Dispatches to the specialized concrete `JSONFormatter` matching `options` and returns
+  /// the populated `ByteBuffer` by value.
+  private static func sanitizeToBuffer(
+    _ bytes: UnsafeBufferPointer<UInt8>,
+    options: Options
+  ) -> ByteBuffer {
+    let isMinify = options.indentChar.isEmpty && options.newLineChar.isEmpty && options.valueSeparationChar.isEmpty
+    let isPretty = !isMinify && options.indentChar == "  " && options.newLineChar == "\n" && options.valueSeparationChar == " "
+    let hasIndentation = !options.indentChar.isEmpty || !options.newLineChar.isEmpty
+    let initialCapacity = hasIndentation ? (bytes.count &* 2 &+ 64) : (bytes.count &+ 16)
+    var outputBuffer = ByteBuffer(initialCapacity: initialCapacity)
+
+    if isMinify {
+      sanitizeBytes(bytes, formatter: MinifyFormatter(), into: &outputBuffer)
+    }
+    else if isPretty {
+      prettyIndentPrefix.withUnsafeBufferPointer { prefix in
+        if let prefixBase = prefix.baseAddress {
+          sanitizeBytes(bytes, formatter: PrettyPrintFormatter(prefixBase: prefixBase), into: &outputBuffer)
+        }
+      }
+    }
+    else {
+      withBorrowedUTF8(options.newLineChar) { newLine in
+        withBorrowedUTF8(options.indentChar) { indent in
+          withBorrowedUTF8(options.valueSeparationChar) { valueSep in
+            let formatter = CustomFormatter(newLine: newLine, indent: indent, valueSep: valueSep)
+            sanitizeBytes(bytes, formatter: formatter, into: &outputBuffer)
+          }
+        }
+      }
+    }
+
+    return outputBuffer
+  }
+
+  /// Core zero-copy byte-level JSON sanitizer writing directly into `outputBuffer`.
+  private static func sanitizeBytes<F: JSONFormatter>(
+    _ bytes: UnsafeBufferPointer<UInt8>,
+    formatter: F,
+    into outputBuffer: inout ByteBuffer
+  ) {
+    let count = bytes.count
+    var openedStructures = ContainerStack()
+    var expectedTypes: ExpectedTokens = .containerStart
     var valueWillStart = false
-    /// Flag set when a value is being ignored as bogus
     var valueBeingIgnored = false
-    
-    var expectedTypes: ExpectedTokens = [.objectStart, .arrayStart]
-    var openedStructures = [UInt8]()
-    
-    let formatting = formattingBytes(for: options)
-    let valueSeparationBytes = formatting.valueSeparationBytes
-    let indentCache = formatting.indentCache
-    
+
+    guard let base = bytes.baseAddress, count > 0 else {
+      openContainer(
+        0x7B,
+        openedStructures: &openedStructures,
+        expectedTypes: &expectedTypes,
+        valueWillStart: &valueWillStart,
+        formatter: formatter,
+        outputBuffer: &outputBuffer
+      )
+      closeOpenStructures(&openedStructures, formatter, &outputBuffer)
+      return
+    }
+
+    var currentIndex = 0
+
     // Skip UTF-8 BOM if present.
-    if bytes.count >= 3,
-       bytes[0] == 0xEF,
-       bytes[1] == 0xBB,
-       bytes[2] == 0xBF {
+    if hasUTF8BOM(base: base, count: count) {
       currentIndex = 3
     }
 
-    // Skip leading whitespace
-    while currentIndex < bytes.count && isWhitespace(bytes[currentIndex]) {
-      currentIndex += 1
+    // Skip leading whitespace.
+    while currentIndex < count, isWhitespace(base[currentIndex]) {
+      currentIndex &+= 1
     }
-    
-    // Check if the JSON starts with a valid JSON opening character
+
+    // Determine whether input starts with a valid opening container ('{' or '[').
     let isValidJsonStart: Bool
-    let startingStructure: UInt8
-    
-    if currentIndex < bytes.count {
-      let firstNonWhitespace = bytes[currentIndex]
+    let startingIsObject: Bool
+
+    if currentIndex < count {
+      let firstNonWhitespace = base[currentIndex]
       if firstNonWhitespace == 0x7B || firstNonWhitespace == 0x5B { // '{' or '['
         isValidJsonStart = true
-        startingStructure = firstNonWhitespace
-      } else {
-        // Determine the starting structure (object or array)
+        startingIsObject = firstNonWhitespace == 0x7B
+      }
+      else {
         var firstRelevantIndex = currentIndex
-        while firstRelevantIndex < bytes.count {
-          let byte = bytes[firstRelevantIndex]
+        while firstRelevantIndex < count {
+          let byte = base[firstRelevantIndex]
           if byte == 0x7D || byte == 0x5D { // '}' or ']'
             break
           }
-          firstRelevantIndex += 1
+          firstRelevantIndex &+= 1
         }
-        
-        let firstRelevantByte = firstRelevantIndex < bytes.count ? bytes[firstRelevantIndex] : 0x7D
-        startingStructure = firstRelevantByte == 0x7D ? 0x7B : 0x5B // '{' or '['
-        
-        isValidJsonStart = false
-      }
-    } else {
-      isValidJsonStart = false
-      startingStructure = 0x7B // '{'
-    }
-    
-    if !isValidJsonStart {
-      // Prepend with an opening brace or bracket if the JSON does not start with a valid opening character
-      processOpenBracketBytes(startingStructure, &indentLevel, indentCache, &outputBuffer)
-      openedStructures.append(startingStructure)
-      
-      if startingStructure == 0x7B { // '{'
-        expectedTypes = [.keyStart, .objectEnd]
-      } else if startingStructure == 0x5B { // '['
-        valueWillStart = true
-        expectedTypes = [.valueStringStart, .valueNumber, .valueBoolean, .valueNull, .objectStart, .arrayStart, .arrayEnd]
-      } else {
-        valueWillStart = true
-        expectedTypes = [.valueStringStart, .valueNumber, .valueBoolean, .valueNull, .objectStart, .arrayStart, .arrayEnd]
-      }
-    }
-    
-    while currentIndex < bytes.count {
-      let byte = bytes[currentIndex]
-      
-      // If we're inside a string, only look for quotes and escape sequences
-      if expectedTypes.contains(.valueStringEnd) || expectedTypes.contains(.keyEnd) {
-        if byte == 0x22 && !escaping { // '"' and not escaped
-          outputBuffer.append(byte)
-          if expectedTypes.contains(.keyEnd) {
-            expectedTypes = [.colon]
-          } else {
-            expectedTypes = [.comma, .objectEnd, .arrayEnd]
-          }
-        } else {
-          outputBuffer.append(byte)
-          if escaping {
-            escaping = false
-          } else if byte == 0x5C { // '\'
-            escaping = true
-          }
-        }
-        currentIndex += 1
-        continue
-      }
-      
-      switch byte {
-        case 0x7B: // '{'
-          if !openedStructures.isEmpty, indentLevel > 0, !expectedTypes.contains(.arrayStart) {
-            removeTrailingCommaBytes(&outputBuffer)
-            
-            // Close any open structures if necessary
-            closeOpenStructuresBytes(&indentLevel, &openedStructures, &expectedTypes, indentCache, &outputBuffer, limit: 1)
-            
-            // Add a trailing comma
-            processCommaBytes(indentLevel, indentCache, &outputBuffer)
-          }
-          
-          processOpenBracketBytes(byte, &indentLevel, indentCache, &outputBuffer)
-          openedStructures.append(byte)
-          expectedTypes = [.keyStart, .objectEnd]
-          
-        case 0x5B: // '['
-          if !openedStructures.isEmpty, indentLevel > 0, !expectedTypes.contains(.arrayStart) {
-            removeTrailingCommaBytes(&outputBuffer)
-            
-            // Close any open structures if necessary
-            closeOpenStructuresBytes(&indentLevel, &openedStructures, &expectedTypes, indentCache, &outputBuffer, limit: 1)
-            
-            // Add a trailing comma
-            processCommaBytes(indentLevel, indentCache, &outputBuffer)
-          }
-          
-          processOpenBracketBytes(byte, &indentLevel, indentCache, &outputBuffer)
-          openedStructures.append(byte)
-          
-          valueWillStart = true
-          expectedTypes = [.valueStringStart, .valueNumber, .valueBoolean, .valueNull, .objectStart, .arrayStart, .arrayEnd]
-          
-        case 0x7D: // '}'
-          if expectedTypes.contains(.objectEnd) {
-            removeTrailingCommaBytes(&outputBuffer)
-            
-            // Before processing the end of object, see if we've got an open array and close that first
-            if !openedStructures.isEmpty, openedStructures.last == 0x5B { // '['
-              processCloseBracketBytes(0x5D, &indentLevel, indentCache, &outputBuffer) // ']'
-              openedStructures.removeLast()
-            }
-            
-            if !openedStructures.isEmpty, openedStructures.last == 0x7B { // '{'
-              processCloseBracketBytes(byte, &indentLevel, indentCache, &outputBuffer)
-              openedStructures.removeLast()
-            }
-            expectedTypes = [.comma, .objectEnd, .arrayEnd]
-          }
-          
-        case 0x5D: // ']'
-          if expectedTypes.contains(.arrayEnd) {
-            removeTrailingCommaBytes(&outputBuffer)
-            
-            // Before processing the end of array, see if we've got an open object and close that first
-            if !openedStructures.isEmpty, openedStructures.last == 0x7B { // '{'
-              processCloseBracketBytes(0x7D, &indentLevel, indentCache, &outputBuffer) // '}'
-              openedStructures.removeLast()
-            }
-            
-            if !openedStructures.isEmpty, openedStructures.last == 0x5B { // '['
-              processCloseBracketBytes(byte, &indentLevel, indentCache, &outputBuffer)
-              openedStructures.removeLast()
-            }
-            expectedTypes = [.comma, .objectEnd, .arrayEnd]
-          }
-          
-        case 0x22: // '"'
-          if expectedTypes.contains(.valueStringStart) {
-            outputBuffer.append(byte)
-            // Found start of string, expect it to end
-            expectedTypes = [.valueStringEnd]
-          } else if !openedStructures.isEmpty, openedStructures.last == 0x7B, expectedTypes.contains(.keyStart) { // '{'
-            outputBuffer.append(byte)
-            expectedTypes = [.keyEnd]
-          }
-          
-        case 0x3A: // ':'
-          if expectedTypes.contains(.colon) {
-            outputBuffer.append(byte)
-            outputBuffer.append(contentsOf: valueSeparationBytes)
-            
-            valueWillStart = true
-            expectedTypes = [.valueStringStart, .valueNumber, .valueBoolean, .valueNull, .objectStart, .arrayStart]
-          }
-          
-        case 0x2C: // ','
-          if expectedTypes.contains(.comma), !expectedTypes.contains(.valueStringEnd) {
-            if valueBeingIgnored {
-              var lookaheadIndex = currentIndex + 1
-              while lookaheadIndex < bytes.count, isWhitespace(bytes[lookaheadIndex]) {
-                lookaheadIndex += 1
-              }
-              
-              if lookaheadIndex >= bytes.count {
-                valueBeingIgnored = false
-                currentIndex += 1
-                continue
-              }
-              
-              let nextByte = bytes[lookaheadIndex]
-              if nextByte == 0x7D || nextByte == 0x5D { // '}' or ']'
-                valueBeingIgnored = false
-                currentIndex += 1
-                continue
-              }
-              
-              let isNextValueStart: Bool
-              if !openedStructures.isEmpty, openedStructures.last == 0x7B { // '{' (object expects a quoted key)
-                isNextValueStart = nextByte == 0x22 // '"'
-              }
-              else {
-                if nextByte == 0x22 || nextByte == 0x7B || nextByte == 0x5B { // '"', '{', '['
-                  isNextValueStart = true
-                }
-                else if isDigit(nextByte) || nextByte == 0x2D || nextByte == 0x2E { // digit, '-', '.'
-                  isNextValueStart = true
-                }
-                else if nextByte == 0x74 || nextByte == 0x54 { // t/T
-                  isNextValueStart = peekBytesMatchUnsafe(bytes, from: lookaheadIndex, match: [0x74, 0x72, 0x75, 0x65]) // "true"
-                }
-                else if nextByte == 0x66 || nextByte == 0x46 { // f/F
-                  isNextValueStart = peekBytesMatchUnsafe(bytes, from: lookaheadIndex, match: [0x66, 0x61, 0x6C, 0x73, 0x65]) // "false"
-                }
-                else if nextByte == 0x6E || nextByte == 0x4E { // n/N
-                  isNextValueStart = peekBytesMatchUnsafe(bytes, from: lookaheadIndex, match: [0x6E, 0x75, 0x6C, 0x6C]) // "null"
-                }
-                else {
-                  isNextValueStart = false
-                }
-              }
-              
-              if !isNextValueStart {
-                currentIndex += 1
-                continue
-              }
-              
-              valueBeingIgnored = false
-              processCommaBytes(indentLevel, indentCache, &outputBuffer)
-            } else {
-              processCommaBytes(indentLevel, indentCache, &outputBuffer)
-            }
-            
-            if !openedStructures.isEmpty, openedStructures.last == 0x7B { // '{'
-              // Inside of an object, a comma should be followed by another key and nothing else
-              expectedTypes = [.keyStart]
-            } else {
-              valueWillStart = true
-              expectedTypes = [.keyStart, .valueStringStart, .valueNumber, .valueBoolean, .valueNull, .objectStart, .arrayStart, .arrayEnd]
-            }
-          }
-          
-        default:
-          // Handle unknown characters, could be accumulating a string or looking
-          // to start a new structure
-          
-          if !isWhitespace(byte) {
-            // When we're here, we're not accumulating characters for a string (key or value)
-            // and we haven't encountered any of the known object structures
-            
-            if valueWillStart {
-              valueWillStart = false
-              
-              // We haven't found an a beginning of a string, an array or an object,
-              // the only valid values can now be:
-              // * null
-              // * number
-              // * boolean
-              
-              // If it's neither of these, we're going to assume this is a string with a missing
-              // double quotes and insert it ourselves
-              if expectedTypes.contains(.valueNull), peekBytesMatchUnsafe(bytes, from: currentIndex, match: [0x6E, 0x75, 0x6C, 0x6C]) { // "null"
-                // Handle null
-                outputBuffer.append(contentsOf: [0x6E, 0x75, 0x6C, 0x6C]) // "null"
-                
-                // Advance past "null"
-                currentIndex += 4
-                
-                expectedTypes = [.comma, .objectEnd, .arrayEnd]
-                continue
-              } else if expectedTypes.contains(.valueBoolean), peekBytesMatchUnsafe(bytes, from: currentIndex, match: [0x74, 0x72, 0x75, 0x65]) { // "true"
-                // Handle true
-                outputBuffer.append(contentsOf: [0x74, 0x72, 0x75, 0x65]) // "true"
-                
-                // Advance past "true"
-                currentIndex += 4
-                
-                expectedTypes = [.comma, .objectEnd, .arrayEnd]
-                continue
-              } else if expectedTypes.contains(.valueBoolean), peekBytesMatchUnsafe(bytes, from: currentIndex, match: [0x66, 0x61, 0x6C, 0x73, 0x65]) { // "false"
-                // Handle false
-                outputBuffer.append(contentsOf: [0x66, 0x61, 0x6C, 0x73, 0x65]) // "false"
-                
-                // Advance past "false"
-                currentIndex += 5
-                
-                expectedTypes = [.comma, .objectEnd, .arrayEnd]
-                continue
-              } else if expectedTypes.contains(.valueNumber), isDigit(byte) || byte == 0x2E || byte == 0x2D { // '.' or '-'
-                // Accumulate number
-                outputBuffer.append(byte)
-                
-                // We expect more numbers or a comma (if within an array) or an end of structure
-                expectedTypes = [.valueNumber, .comma, .objectEnd, .arrayEnd]
-              } else {
-                // This is an unknown value, we cannot know where it ends and so
-                // the only sensible thing to do is to add a `null` and then wait for it to end
-                outputBuffer.append(contentsOf: [0x6E, 0x75, 0x6C, 0x6C]) // "null"
-                
-                valueBeingIgnored = true
-                
-                // We expect to end the string
-                expectedTypes = [.comma, .objectEnd, .arrayEnd]
-              }
-            } else if expectedTypes.contains(.valueNumber) {
-              // Accumulate number
-              outputBuffer.append(byte)
-              
-              // We expect more numbers or a comma (if within an array) or an end of structure
-              expectedTypes = [.valueNumber, .comma, .objectEnd, .arrayEnd]
-            }
-          }
-      }
-      
-      currentIndex += 1
-    }
-    
-    // If we're still expecting a string end, close the string
-    if expectedTypes.contains(.valueStringEnd) || expectedTypes.contains(.keyEnd) {
-      if escaping {
-        outputBuffer.append(0x5C) // '\'
-      }
-      outputBuffer.append(0x22) // '"'
-    }
-    
-    // Close any remaining open structures
-    closeOpenStructuresBytes(&indentLevel, &openedStructures, &expectedTypes, indentCache, &outputBuffer)
-    
-    return String(decoding: outputBuffer, as: UTF8.self)
-  }
-  
-  /// Peeks ahead to check if bytes match a specific sequence (unsafe version)
-  private static func peekBytesMatchUnsafe(_ bytes: UnsafeBufferPointer<UInt8>, from index: Int, match pattern: [UInt8]) -> Bool {
-    guard index + pattern.count <= bytes.count else { return false }
-    
-    for offset in 0..<pattern.count {
-      var byte = bytes[index + offset]
-      if byte >= 0x41 && byte <= 0x5A { // Convert uppercase ASCII to lowercase
-        byte &+= 0x20
-      }
-      if byte != pattern[offset] {
-        return false
-      }
-    }
-    return true
-  }
-  
-  /// Internal method: Sanitizes and formats JSON using byte-level processing for optimal performance
-  /// - Parameters:
-  ///   - bytes: The input JSON as UTF-8 bytes, potentially malformed
-  ///   - options: Formatting options
-  /// - Returns: A sanitized and formatted JSON string
-  private static func sanitizeBytes(_ bytes: [UInt8], options: Options) -> String {
-    var outputBuffer = ContiguousArray<UInt8>()
-    outputBuffer.reserveCapacity(bytes.count + (bytes.count / 2)) // Reserve extra space for formatting
-    
-    var indentLevel = 0
-    var currentIndex = 0
-    
-    /// Flag set when we're escaping an encountered `\` character within a key / value
-    var escaping = false
-    
-    /// Flag set when we've encountered a key and are now looking for a valid value type
-    var valueWillStart = false
-    /// Flag set when a value is being ignored as bogus
-    var valueBeingIgnored = false
-    
-    var expectedTypes: ExpectedTokens = [.objectStart, .arrayStart]
-    var openedStructures = [UInt8]()
-    
-    let formatting = formattingBytes(for: options)
-    let valueSeparationBytes = formatting.valueSeparationBytes
-    let indentCache = formatting.indentCache
-    
-    // Skip UTF-8 BOM if present.
-    if bytes.count >= 3,
-       bytes[0] == 0xEF,
-       bytes[1] == 0xBB,
-       bytes[2] == 0xBF {
-      currentIndex = 3
-    }
 
-    // Skip leading whitespace
-    while currentIndex < bytes.count, isWhitespace(bytes[currentIndex]) {
-      currentIndex += 1
-    }
-    
-    // Check if the JSON starts with a valid JSON opening character
-    let isValidJsonStart: Bool
-    let startingStructure: UInt8
-    
-    if currentIndex < bytes.count {
-      let firstNonWhitespace = bytes[currentIndex]
-      if firstNonWhitespace == 0x7B || firstNonWhitespace == 0x5B { // '{' or '['
-        isValidJsonStart = true
-        startingStructure = firstNonWhitespace
-      } else {
-        // Determine the starting structure (object or array)
-        let firstRelevantIndex = bytes.firstIndex { byte in
-          byte == 0x7D || byte == 0x5D // '}' or ']'
-        } ?? bytes.count
-        
-        let firstRelevantByte = firstRelevantIndex < bytes.count ? bytes[firstRelevantIndex] : 0x7D
-        startingStructure = firstRelevantByte == 0x7D ? 0x7B : 0x5B // '{' or '['
-        
-        isValidJsonStart = false
-      }
-    } else {
-      isValidJsonStart = false
-      startingStructure = 0x7B // '{'
-    }
-    
-    if !isValidJsonStart {
-      // Prepend with an opening brace or bracket if the JSON does not start with a valid opening character
-      processOpenBracketBytes(startingStructure, &indentLevel, indentCache, &outputBuffer)
-      openedStructures.append(startingStructure)
-      
-      if startingStructure == 0x7B { // '{'
-        expectedTypes = [.keyStart, .objectEnd]
-      } else if startingStructure == 0x5B { // '['
-        valueWillStart = true
-        expectedTypes = [.valueStringStart, .valueNumber, .valueBoolean, .valueNull, .objectStart, .arrayStart, .arrayEnd]
-      } else {
-        valueWillStart = true
-        expectedTypes = [.valueStringStart, .valueNumber, .valueBoolean, .valueNull, .objectStart, .arrayStart, .arrayEnd]
-      }
-    }
-    
-    while currentIndex < bytes.count {
-      let byte = bytes[currentIndex]
-      
-      // If we're inside a string, only look for quotes and escape sequences
-      if expectedTypes.contains(.valueStringEnd) || expectedTypes.contains(.keyEnd) {
-        if byte == 0x22 && !escaping { // '"' and not escaped
-          outputBuffer.append(byte)
-          if expectedTypes.contains(.keyEnd) {
-            expectedTypes = [.colon]
-          } else {
-            expectedTypes = [.comma, .objectEnd, .arrayEnd]
-          }
-        } else {
-          outputBuffer.append(byte)
-          if escaping {
-            escaping = false
-          } else if byte == 0x5C { // '\'
-            escaping = true
-          }
-        }
-        currentIndex += 1
-        continue
-      }
-      
-      switch byte {
-        case 0x7B: // '{'
-          if !openedStructures.isEmpty, indentLevel > 0, !expectedTypes.contains(.arrayStart) {
-            removeTrailingCommaBytes(&outputBuffer)
-            
-            // Close any open structures if necessary
-            closeOpenStructuresBytes(&indentLevel, &openedStructures, &expectedTypes, indentCache, &outputBuffer, limit: 1)
-            
-            // Add a trailing comma
-            processCommaBytes(indentLevel, indentCache, &outputBuffer)
-          }
-          
-          processOpenBracketBytes(byte, &indentLevel, indentCache, &outputBuffer)
-          openedStructures.append(byte)
-          expectedTypes = [.keyStart, .objectEnd]
-          
-        case 0x5B: // '['
-          if !openedStructures.isEmpty, indentLevel > 0, !expectedTypes.contains(.arrayStart) {
-            removeTrailingCommaBytes(&outputBuffer)
-            
-            // Close any open structures if necessary
-            closeOpenStructuresBytes(&indentLevel, &openedStructures, &expectedTypes, indentCache, &outputBuffer, limit: 1)
-            
-            // Add a trailing comma
-            processCommaBytes(indentLevel, indentCache, &outputBuffer)
-          }
-          
-          processOpenBracketBytes(byte, &indentLevel, indentCache, &outputBuffer)
-          openedStructures.append(byte)
-          
-          valueWillStart = true
-          expectedTypes = [.valueStringStart, .valueNumber, .valueBoolean, .valueNull, .objectStart, .arrayStart, .arrayEnd]
-          
-        case 0x7D: // '}'
-          if expectedTypes.contains(.objectEnd) {
-            removeTrailingCommaBytes(&outputBuffer)
-            
-            // Before processing the end of object, see if we've got an open array and close that first
-            if !openedStructures.isEmpty, openedStructures.last == 0x5B { // '['
-              processCloseBracketBytes(0x5D, &indentLevel, indentCache, &outputBuffer) // ']'
-              openedStructures.removeLast()
-            }
-            
-            if !openedStructures.isEmpty, openedStructures.last == 0x7B { // '{'
-              processCloseBracketBytes(byte, &indentLevel, indentCache, &outputBuffer)
-              openedStructures.removeLast()
-            }
-            expectedTypes = [.comma, .objectEnd, .arrayEnd]
-          }
-          
-        case 0x5D: // ']'
-          if expectedTypes.contains(.arrayEnd) {
-            removeTrailingCommaBytes(&outputBuffer)
-            
-            // Before processing the end of array, see if we've got an open object and close that first
-            if !openedStructures.isEmpty, openedStructures.last == 0x7B { // '{'
-              processCloseBracketBytes(0x7D, &indentLevel, indentCache, &outputBuffer) // '}'
-              openedStructures.removeLast()
-            }
-            
-            if !openedStructures.isEmpty, openedStructures.last == 0x5B { // '['
-              processCloseBracketBytes(byte, &indentLevel, indentCache, &outputBuffer)
-              openedStructures.removeLast()
-            }
-            expectedTypes = [.comma, .objectEnd, .arrayEnd]
-          }
-          
-        case 0x22: // '"'
-          if expectedTypes.contains(.valueStringStart) {
-            outputBuffer.append(byte)
-            // Found start of string, expect it to end
-            expectedTypes = [.valueStringEnd]
-          } else if !openedStructures.isEmpty, openedStructures.last == 0x7B, expectedTypes.contains(.keyStart) { // '{'
-            outputBuffer.append(byte)
-            expectedTypes = [.keyEnd]
-          }
-          
-        case 0x3A: // ':'
-          if expectedTypes.contains(.colon) {
-            outputBuffer.append(byte)
-            outputBuffer.append(contentsOf: valueSeparationBytes)
-            
-            valueWillStart = true
-            expectedTypes = [.valueStringStart, .valueNumber, .valueBoolean, .valueNull, .objectStart, .arrayStart]
-          }
-          
-        case 0x2C: // ','
-          if expectedTypes.contains(.comma), !expectedTypes.contains(.valueStringEnd) {
-            if valueBeingIgnored {
-              var lookaheadIndex = currentIndex + 1
-              while lookaheadIndex < bytes.count, isWhitespace(bytes[lookaheadIndex]) {
-                lookaheadIndex += 1
-              }
-              
-              if lookaheadIndex >= bytes.count {
-                valueBeingIgnored = false
-                currentIndex += 1
-                continue
-              }
-              
-              let nextByte = bytes[lookaheadIndex]
-              if nextByte == 0x7D || nextByte == 0x5D { // '}' or ']'
-                valueBeingIgnored = false
-                currentIndex += 1
-                continue
-              }
-              
-              let isNextValueStart: Bool
-              if !openedStructures.isEmpty, openedStructures.last == 0x7B { // '{' (object expects a quoted key)
-                isNextValueStart = nextByte == 0x22 // '"'
-              }
-              else {
-                if nextByte == 0x22 || nextByte == 0x7B || nextByte == 0x5B { // '"', '{', '['
-                  isNextValueStart = true
-                }
-                else if isDigit(nextByte) || nextByte == 0x2D || nextByte == 0x2E { // digit, '-', '.'
-                  isNextValueStart = true
-                }
-                else if nextByte == 0x74 || nextByte == 0x54 { // t/T
-                  isNextValueStart = peekBytesMatch(bytes, from: lookaheadIndex, match: [0x74, 0x72, 0x75, 0x65]) // "true"
-                }
-                else if nextByte == 0x66 || nextByte == 0x46 { // f/F
-                  isNextValueStart = peekBytesMatch(bytes, from: lookaheadIndex, match: [0x66, 0x61, 0x6C, 0x73, 0x65]) // "false"
-                }
-                else if nextByte == 0x6E || nextByte == 0x4E { // n/N
-                  isNextValueStart = peekBytesMatch(bytes, from: lookaheadIndex, match: [0x6E, 0x75, 0x6C, 0x6C]) // "null"
-                }
-                else {
-                  isNextValueStart = false
-                }
-              }
-              
-              if !isNextValueStart {
-                currentIndex += 1
-                continue
-              }
-              
-              valueBeingIgnored = false
-              processCommaBytes(indentLevel, indentCache, &outputBuffer)
-            } else {
-              processCommaBytes(indentLevel, indentCache, &outputBuffer)
-            }
-            
-            if !openedStructures.isEmpty, openedStructures.last == 0x7B { // '{'
-              // Inside of an object, a comma should be followed by another key and nothing else
-              expectedTypes = [.keyStart]
-            } else {
-              valueWillStart = true
-              expectedTypes = [.keyStart, .valueStringStart, .valueNumber, .valueBoolean, .valueNull, .objectStart, .arrayStart, .arrayEnd]
-            }
-          }
-          
-        default:
-          // Handle unknown characters, could be accumulating a string or looking
-          // to start a new structure
-          
-          if !isWhitespace(byte) {
-            // When we're here, we're not accumulating characters for a string (key or value)
-            // and we haven't encountered any of the known object structures
-            
-            if valueWillStart {
-              valueWillStart = false
-              
-              // We haven't found an a beginning of a string, an array or an object,
-              // the only valid values can now be:
-              // * null
-              // * number
-              // * boolean
-              
-              // If it's neither of these, we're going to assume this is a string with a missing
-              // double quotes and insert it ourselves
-              if expectedTypes.contains(.valueNull), peekBytesMatch(bytes, from: currentIndex, match: [0x6E, 0x75, 0x6C, 0x6C]) { // "null"
-                // Handle null
-                outputBuffer.append(contentsOf: [0x6E, 0x75, 0x6C, 0x6C]) // "null"
-                
-                // Advance past "null"
-                currentIndex += 4
-                
-                expectedTypes = [.comma, .objectEnd, .arrayEnd]
-                continue
-              } else if expectedTypes.contains(.valueBoolean), peekBytesMatch(bytes, from: currentIndex, match: [0x74, 0x72, 0x75, 0x65]) { // "true"
-                // Handle true
-                outputBuffer.append(contentsOf: [0x74, 0x72, 0x75, 0x65]) // "true"
-                
-                // Advance past "true"
-                currentIndex += 4
-                
-                expectedTypes = [.comma, .objectEnd, .arrayEnd]
-                continue
-              } else if expectedTypes.contains(.valueBoolean), peekBytesMatch(bytes, from: currentIndex, match: [0x66, 0x61, 0x6C, 0x73, 0x65]) { // "false"
-                // Handle false
-                outputBuffer.append(contentsOf: [0x66, 0x61, 0x6C, 0x73, 0x65]) // "false"
-                
-                // Advance past "false"
-                currentIndex += 5
-                
-                expectedTypes = [.comma, .objectEnd, .arrayEnd]
-                continue
-              } else if expectedTypes.contains(.valueNumber), isDigit(byte) || byte == 0x2E || byte == 0x2D { // '.' or '-'
-                // Accumulate number
-                outputBuffer.append(byte)
-                
-                // We expect more numbers or a comma (if within an array) or an end of structure
-                expectedTypes = [.valueNumber, .comma, .objectEnd, .arrayEnd]
-              } else {
-                // This is an unknown value, we cannot know where it ends and so
-                // the only sensible thing to do is to add a `null` and then wait for it to end
-                outputBuffer.append(contentsOf: [0x6E, 0x75, 0x6C, 0x6C]) // "null"
-                
-                valueBeingIgnored = true
-                
-                // We expect to end the string
-                expectedTypes = [.comma, .objectEnd, .arrayEnd]
-              }
-            } else if expectedTypes.contains(.valueNumber) {
-              // Accumulate number
-              outputBuffer.append(byte)
-              
-              // We expect more numbers or a comma (if within an array) or an end of structure
-              expectedTypes = [.valueNumber, .comma, .objectEnd, .arrayEnd]
-            }
-          }
-      }
-      
-      currentIndex += 1
-    }
-    
-    // If we're still expecting a string end, close the string
-    if expectedTypes.contains(.valueStringEnd) || expectedTypes.contains(.keyEnd) {
-      if escaping {
-        outputBuffer.append(0x5C) // '\'
-      }
-      outputBuffer.append(0x22) // '"'
-    }
-    
-    // Close any remaining open structures
-    closeOpenStructuresBytes(&indentLevel, &openedStructures, &expectedTypes, indentCache, &outputBuffer)
-    
-    return String(decoding: outputBuffer, as: UTF8.self)
-  }
-  
-  /// Original string-based sanitization method (kept for compatibility/comparison)
-  /// - Parameters:
-  ///   - json: The input JSON string, potentially malformed
-  ///   - options: Formatting options (default is .prettyPrint)
-  /// - Returns: A sanitized and formatted JSON string
-  private static func sanitizeString(_ json: String, options: Options = .prettyPrint) -> String {
-    var formatted = StringBuilder()
-    var indentLevel = 0
-    var currentIndex = json.startIndex
-    
-    /// Flag set when we're escaping an encountered `\` character within a key / value
-    var escaping = false
-    
-    /// Flat set when we've encountered a key and are now looking for a valid value type
-    var valueWillStart = false
-    /// Flag set when a value is being ignored as bogus
-    var valueBeingIgnored = false
-    
-    var expectedTypes: Set<ExpectedType> = [.objectStart, .arrayStart]
-    var openedStructures = [Character]()
-    
-    // Skip leading whitespace
-    while currentIndex < json.endIndex, json[currentIndex].isWhitespace {
-      currentIndex = json.index(after: currentIndex)
-    }
-    
-    // Check if the JSON starts with a valid JSON opening character
-    let isValidJsonStart: Bool
-    let startingStructure: Character
-    
-    if currentIndex < json.endIndex {
-      let firstNonWhitespace = json[currentIndex]
-      if firstNonWhitespace == ExpectedType.objectStart.char() || firstNonWhitespace == ExpectedType.arrayStart.char() {
-        isValidJsonStart = true
-        startingStructure = firstNonWhitespace
-      }
-      else {
-        // Determine the starting structure (object or array)
-        let firstRelevantIndex = json.firstIndex { char in
-          char == ExpectedType.objectEnd.char() || char == ExpectedType.arrayEnd.char()
-        } ?? json.endIndex
-        
-        let firstRelevantChar = json[firstRelevantIndex]
-        startingStructure = firstRelevantChar == ExpectedType.objectEnd.char()
-        ? ExpectedType.objectStart.char()
-        : ExpectedType.arrayStart.char()
-        
+        let firstRelevantByte = firstRelevantIndex < count ? base[firstRelevantIndex] : 0x7D
+        startingIsObject = firstRelevantByte == 0x7D
         isValidJsonStart = false
       }
     }
     else {
       isValidJsonStart = false
-      startingStructure = ExpectedType.objectStart.char()
+      startingIsObject = true
     }
-    
+
     if !isValidJsonStart {
-      // Prepend with an opening brace or bracket if the JSON does not start with a valid opening character
-      processOpenBracket(startingStructure, &indentLevel, options, &formatted)
-      openedStructures.append(startingStructure)
-      
-      if startingStructure == ExpectedType.objectStart.char() {
-        expectedTypes = [.keyStart, .objectEnd]
-      }
-      else if startingStructure == ExpectedType.arrayStart.char() {
-        expectedTypes = [.keyStart, .arrayEnd]
-      }
-      else {
-        valueWillStart = true
-        
-        expectedTypes = [
-          .valueStringStart,
-          .valueNumber,
-          .valueBoolean,
-          .valueNull,
-          .objectStart,
-          .arrayStart,
-          .arrayEnd
-        ]
-      }
+      openContainer(
+        startingIsObject ? 0x7B : 0x5B,
+        openedStructures: &openedStructures,
+        expectedTypes: &expectedTypes,
+        valueWillStart: &valueWillStart,
+        formatter: formatter,
+        outputBuffer: &outputBuffer
+      )
     }
-    
-    while currentIndex < json.endIndex {
-      let char = json[currentIndex]
-      
-      switch char {
-        case ExpectedType.objectStart.char():
-          if expectedTypes.contains(.valueStringEnd) {
-            formatted.append(char)
-            break
+
+    while currentIndex < count {
+      let byte = base[currentIndex]
+
+      switch byte {
+        case 0x20, 0x0A, 0x0D, 0x09: // whitespace
+          break
+
+        case 0x22: // '"'
+          if expectedTypes.contains(.valueStringStart) {
+            currentIndex = scanAndAppendString(base: base, count: count, startIndex: currentIndex, into: &outputBuffer)
+            expectedTypes = .afterValue
+            continue
           }
-          
-          if !openedStructures.isEmpty, indentLevel > 0, !expectedTypes.contains(.arrayStart) {
-            removeTrailingComma(&formatted)
-            
-            // Close any open structures if necessary
-            closeOpenStructures(&indentLevel, &openedStructures, &expectedTypes, options, &formatted, limit: 1)
-            
-            // Add a trailing comma
-            processComma(indentLevel, options, &formatted)
+          else if openedStructures.lastIsObject, expectedTypes.contains(.keyStart) {
+            currentIndex = scanAndAppendString(base: base, count: count, startIndex: currentIndex, into: &outputBuffer)
+            expectedTypes = .colon
+            continue
           }
-          
-          processOpenBracket(char, &indentLevel, options, &formatted)
-          openedStructures.append(char)
-          expectedTypes = [.keyStart, .objectEnd]
-          
-        case ExpectedType.arrayStart.char():
-          if expectedTypes.contains(.valueStringEnd) {
-            formatted.append(char)
-            break
-          }
-          
-          if !openedStructures.isEmpty, indentLevel > 0, !expectedTypes.contains(.arrayStart) {
-            removeTrailingComma(&formatted)
-            
-            // Close any open structures if necessary
-            closeOpenStructures(&indentLevel, &openedStructures, &expectedTypes, options, &formatted, limit: 1)
-            
-            // Add a trailing comma
-            processComma(indentLevel, options, &formatted)
-          }
-          
-          processOpenBracket(char, &indentLevel, options, &formatted)
-          openedStructures.append(char)
-          
-          valueWillStart = true
-          
-          expectedTypes = [
-            .valueStringStart,
-            .valueNumber,
-            .valueBoolean,
-            .valueNull,
-            .objectStart,
-            .arrayStart,
-            .arrayEnd
-          ]
-        case ExpectedType.objectEnd.char():
-          if expectedTypes.contains(.valueStringEnd) {
-            formatted.append(char)
-            break
-          }
-          
-          if expectedTypes.contains(.objectEnd) {
-            removeTrailingComma(&formatted)
-            
-            // Before processing the end of object, see if we've got an open array and close that first
-            if !openedStructures.isEmpty, openedStructures.last == ExpectedType.arrayStart.char() {
-              processCloseBracket(ExpectedType.arrayEnd.char(), &indentLevel, options, &formatted)
-              openedStructures.removeLast()
-            }
-            
-            if !openedStructures.isEmpty, openedStructures.last == ExpectedType.objectStart.char() {
-              processCloseBracket(char, &indentLevel, options, &formatted)
-              openedStructures.removeLast()
-            }
-            expectedTypes = [.comma, .objectEnd, .arrayEnd]
-          }
-          
-        case ExpectedType.arrayEnd.char():
-          if expectedTypes.contains(.valueStringEnd) {
-            formatted.append(char)
-            break
-          }
-          
-          if expectedTypes.contains(.arrayEnd) {
-            removeTrailingComma(&formatted)
-            
-            // Before processing the end of array, see if we've got an open object and close that first
-            if !openedStructures.isEmpty, openedStructures.last == ExpectedType.objectStart.char() {
-              processCloseBracket(ExpectedType.objectEnd.char(), &indentLevel, options, &formatted)
-              openedStructures.removeLast()
-            }
-            
-            if !openedStructures.isEmpty, openedStructures.last == ExpectedType.arrayStart.char() {
-              processCloseBracket(char, &indentLevel, options, &formatted)
-              openedStructures.removeLast()
-            }
-            expectedTypes = [.comma, .objectEnd, .arrayEnd]
-          }
-        case ExpectedType.doubleQuotes.char():
-          if expectedTypes.contains(.keyEnd) {
-            formatted.append(char)
-            
-            if escaping {
-              // this quote is being escaped, we haven't ended yet
-              escaping = false
-            }
-            else {
-              expectedTypes = [.colon]
-            }
-          }
-          else if expectedTypes.contains(.valueStringStart) {
-            formatted.append(char)
-            openedStructures.append(char)
-            
-            // Found start of string, expect it to end
-            expectedTypes = [.valueStringEnd]
-          }
-          else if expectedTypes.contains(.valueStringEnd) {
-            formatted.append(char)
-            
-            if escaping {
-              // quote within the value is being escaped, we haven't ended yet
-              escaping = false
-            }
-            else {
-              // Expect a comma for more strings in an array, or a } or ]
-              openedStructures.removeLast()
-              expectedTypes = [.comma, .objectEnd, .arrayEnd]
-            }
-          }
-          else if !openedStructures.isEmpty, openedStructures.last == ExpectedType.objectStart.char(), expectedTypes.contains(.keyStart) {
-            formatted.append(char)
-            
-            expectedTypes = [.keyEnd]
-          }
-        case ExpectedType.colon.char():
-          if expectedTypes.contains(.valueStringEnd) {
-            formatted.append(char)
-            break
-          }
-          
+
+        case 0x7B, 0x5B: // '{' or '['
+          openContainer(
+            byte,
+            openedStructures: &openedStructures,
+            expectedTypes: &expectedTypes,
+            valueWillStart: &valueWillStart,
+            formatter: formatter,
+            outputBuffer: &outputBuffer
+          )
+
+        case 0x7D, 0x5D: // '}' or ']'
+          closeContainer(
+            closingIsObject: byte == 0x7D,
+            openedStructures: &openedStructures,
+            expectedTypes: &expectedTypes,
+            formatter: formatter,
+            outputBuffer: &outputBuffer
+          )
+
+        case 0x3A: // ':'
           if expectedTypes.contains(.colon) {
-            formatted.append(ExpectedType.colon.char())
-            formatted.append(options.valueSeparationChar)
-            
+            outputBuffer.append(0x3A)
+            formatter.appendValueSeparator(to: &outputBuffer)
+
             valueWillStart = true
-            
-            expectedTypes = [
-              .valueStringStart,
-              .valueNumber,
-              .valueBoolean,
-              .valueNull,
-              .objectStart,
-              .arrayStart
-            ]
+            expectedTypes = .afterColon
           }
-        case ExpectedType.comma.char():
-          if expectedTypes.contains(.valueStringEnd) {
-            formatted.append(char)
-            break
-          }
-          
+
+        case 0x2C: // ','
           if expectedTypes.contains(.comma) {
             if valueBeingIgnored {
-              valueBeingIgnored.toggle()
+              var lookaheadIndex = currentIndex &+ 1
+              while lookaheadIndex < count, isWhitespace(base[lookaheadIndex]) {
+                lookaheadIndex &+= 1
+              }
+
+              if lookaheadIndex >= count {
+                valueBeingIgnored = false
+                currentIndex &+= 1
+                continue
+              }
+
+              let nextByte = base[lookaheadIndex]
+              if nextByte == 0x7D || nextByte == 0x5D { // '}' or ']'
+                valueBeingIgnored = false
+                currentIndex &+= 1
+                continue
+              }
+
+              let isNextValueStart: Bool
+              if openedStructures.lastIsObject {
+                isNextValueStart = nextByte == 0x22 // '"'
+              }
+              else {
+                isNextValueStart = startsJSONValue(base: base, count: count, at: lookaheadIndex, firstByte: nextByte)
+              }
+
+              if !isNextValueStart {
+                currentIndex &+= 1
+                continue
+              }
+
+              valueBeingIgnored = false
             }
-            else {
-              processComma(indentLevel, options, &formatted)
-            }
-            
-            if !openedStructures.isEmpty, openedStructures.last == ExpectedType.objectStart.char() {
-              // Inside of an object, a comma should be followed by another key and nothing else
-              expectedTypes = [.keyStart]
+
+            processComma(openedStructures.count, formatter, &outputBuffer)
+
+            if openedStructures.lastIsObject {
+              expectedTypes = .keyStart
             }
             else {
               valueWillStart = true
-              
-              expectedTypes = [
-                .keyStart,
-                .valueStringStart,
-                .valueNumber,
-                .valueBoolean,
-                .valueNull,
-                .objectStart,
-                .arrayStart,
-                .arrayEnd
-              ]
+              expectedTypes = .arrayElement
             }
           }
+
         default:
-          // Handle unknown characters, could be accumulating a string or looking
-          // to start a new structure
-          
-          if expectedTypes.contains(.keyEnd) || expectedTypes.contains(.valueStringEnd) {
-            // accumulating a string, expecting to end eventually
-            formatted.append(char)
-            
-            if escaping {
-              escaping = false
+          if valueWillStart {
+            valueWillStart = false
+
+            if expectedTypes.contains(.valueNumber), isNumberStart(byte) {
+              currentIndex = scanAndAppendNumber(base: base, count: count, startIndex: currentIndex, into: &outputBuffer)
+              expectedTypes = .numberContinuation
+              continue
             }
-            else if char == "\\" {
-              escaping = true
+
+            if let literal = matchLiteral(base: base, count: count, at: currentIndex, firstByte: byte),
+               expectedTypes.contains(literal.expectedToken) {
+              outputBuffer.append(literal)
+              currentIndex &+= literal.byteCount
+              expectedTypes = .afterValue
+              continue
             }
+
+            // Unknown unquoted value: replace with `null` and ignore until the next delimiter.
+            outputBuffer.append(.nullLiteral)
+            valueBeingIgnored = true
+            expectedTypes = .afterValue
           }
-          else if !char.isWhitespace {
-            // When we're here, we're not accumulating characters for a string (key or value)
-            // and we haven't encountered any of the known object structures
-            
-            // [.valueStringStart, .valueNumber, .valueBoolean, .valueNull]
-            
-            if valueWillStart {
-              valueWillStart = false
-              
-              // We haven't found an a beginning of a string, an array or an object,
-              // the only valid values can now be:
-              // * null
-              // * number
-              // * boolean
-              
-              // If it's neither of these, we're going to assume this is a string with a missing
-              // double quotes and insert it ourselves
-              if expectedTypes.contains(.valueNull), json.peek(aheadFrom: currentIndex, match: "null") {
-                // Handle null
-                formatted.append("null")
-                
-                // Advance past "null"
-                currentIndex = json.index(currentIndex, offsetBy: 4)
-                
-                expectedTypes = [
-                  .comma,
-                  .objectEnd,
-                  .arrayEnd
-                ]
-                
-                continue
-              }
-              else if expectedTypes.contains(.valueBoolean), json.peek(aheadFrom: currentIndex, match: "true") {
-                // Handle true
-                formatted.append("true")
-                
-                // Advance past "true"
-                currentIndex = json.index(currentIndex, offsetBy: 4)
-                
-                expectedTypes = [
-                  .comma,
-                  .objectEnd,
-                  .arrayEnd
-                ]
-                continue
-              }
-              else if expectedTypes.contains(.valueBoolean), json.peek(aheadFrom: currentIndex, match: "false") {
-                // Handle false
-                formatted.append("false")
-                
-                // Advance past "false"
-                currentIndex = json.index(currentIndex, offsetBy: 5)
-                
-                expectedTypes = [
-                  .comma,
-                  .objectEnd,
-                  .arrayEnd
-                ]
-                continue
-              }
-              else if expectedTypes.contains(.valueNumber),
-                      char.isNumber || char == "." || char == "-" {
-                // Accumulate number
-                formatted.append(char)
-                
-                // We expect more numbers or a comma (if within an array) or an end of structure
-                expectedTypes = [
-                  .valueNumber,
-                  .comma,
-                  .objectEnd,
-                  .arrayEnd
-                ]
-              }
-              else {
-                // This is an unknown value, we cannot know where it ends and so
-                // the only sensible thing to do is to add a `null` and then wait for it to end
-                formatted.append("null")
-                
-                valueBeingIgnored = true
-                
-                // We expect to end the string
-                expectedTypes = [
-                  .comma,
-                  .objectEnd,
-                  .arrayEnd
-                ]
-              }
-            }
-            else if expectedTypes.contains(.valueNumber) {
-              // Accumulate number
-              formatted.append(char)
-              
-              // We expect more numbers or a comma (if within an array) or an end of structure
-              expectedTypes = [
-                .valueNumber,
-                .comma,
-                .objectEnd,
-                .arrayEnd
-              ]
-            }
+          else if expectedTypes.contains(.valueNumber) {
+            outputBuffer.append(byte)
+            expectedTypes = .numberContinuation
           }
       }
-      
-      currentIndex = json.index(after: currentIndex)
+
+      currentIndex &+= 1
     }
-    
-    // Close any remaining open structures
-    closeOpenStructures(&indentLevel, &openedStructures, &expectedTypes, options, &formatted)
-    
-    return formatted.toString()
-  }
-  
-  /// Sanitizes and formats the input JSON string
-  /// - Parameters:
-  ///   - json: The input JSON data, potentially malformed
-  ///   - options: Formatting options (default is .prettyPrint)
-  /// - Returns: A sanitized and formatted JSON string
-  public static func sanitize(_ data: Data, options: Options = .prettyPrint) -> String? {
-    guard let json = String(data: data, encoding: .utf8) else {
-      return nil
-    }
-    return SwiftJSONSanitizer.sanitize(json, options: options)
-  }
-  
-  /// Sanitizes and formats the input JSON data
-  /// - Parameters:
-  ///   - data: The input JSON data, potentially malformed
-  ///   - options: Formatting options (default is .prettyPrint)
-  /// - Returns: Sanitized and formatted JSON data, or nil if the input couldn't be processed
-  public static func sanitizeData(_ data: Data, options: Options = .prettyPrint) -> Data? {
-    guard let json = String(data: data, encoding: .utf8) else {
-      return nil
-    }
-    
-    let sanitizedString = SwiftJSONSanitizer.sanitize(json, options: options)
-    return sanitizedString.data(using: .utf8)
+
+    // Close any remaining open structures.
+    closeOpenStructures(&openedStructures, formatter, &outputBuffer)
   }
 }
 
-// MARK: - Private
+// MARK: - Private Byte-Level Helpers
 
 extension SwiftJSONSanitizer {
-  /// Removes any trailing commas from the formatted string
-  /// - Parameter str: The input StringBuilder
-  private static func removeTrailingComma(_ str: inout StringBuilder) {
-    if let lastNonWhitespaceIndex = str.lastIndex(where: { !$0.isWhitespace }) {
-      if str[lastNonWhitespaceIndex] == ExpectedType.comma.char() {
-        str.remove(at: lastNonWhitespaceIndex)
-        
-        // Remove any trailing whitespace
-        while let lastChar = str.last, lastChar.isWhitespace {
-          str.removeLast()
-        }
-      }
-    }
+  /// Returns `true` if `base[0..<count]` begins with a 3-byte UTF-8 BOM (`0xEF 0xBB 0xBF`).
+  @inline(__always)
+  private static func hasUTF8BOM(base: UnsafePointer<UInt8>, count: Int) -> Bool {
+    return count >= 3
+      && base[0] == 0xEF
+      && base[1] == 0xBB
+      && base[2] == 0xBF
   }
-  
-  /// Processes an opening bracket or brace
-  /// - Parameters:
-  ///   - bracket: The opening bracket or brace character
-  ///   - indentLevel: The current indentation level (will be incremented)
-  ///   - options: Formatting options
-  ///   - formatted: The StringBuilder to append the formatted string
-  private static func processOpenBracket(_ bracket: Character, _ indentLevel: inout Int, _ options: Options, _ formatted: inout StringBuilder) {
-    indentLevel += 1
-    formatted.append(bracket)
-    formatted.append(options.newLineChar)
-    formatted.append(String(repeating: options.indentChar, count: indentLevel))
-  }
-  
-  /// Processes a closing bracket or brace
-  /// - Parameters:
-  ///   - bracket: The closing bracket or brace character
-  ///   - indentLevel: The current indentation level (will be decremented)
-  ///   - options: Formatting options
-  ///   - formatted: The StringBuilder to append the formatted string
-  private static func processCloseBracket(_ bracket: Character, _ indentLevel: inout Int, _ options: Options, _ formatted: inout StringBuilder) {
-    indentLevel = max(0, indentLevel - 1)
-    formatted.append(options.newLineChar)
-    formatted.append(String(repeating: options.indentChar, count: indentLevel))
-    formatted.append(bracket)
-  }
-  
-  /// Processes a closing string
-  /// - Parameters:
-  ///   - formatted: The StringBuilder to append the formatted string
-  private static func processCloseString(_ formatted: inout StringBuilder) {
-    formatted.append(ExpectedType.valueStringEnd.char())
-  }
-  
-  /// Processes a comma
-  /// - Parameters:
-  ///   - indentLevel: The current indentation level
-  ///   - options: Formatting options
-  ///   - formatted: The StringBuilder to append the formatted string
-  private static func processComma(_ indentLevel: Int, _ options: Options, _ formatted: inout StringBuilder) {
-    formatted.append(ExpectedType.comma.char())
-    formatted.append(options.newLineChar)
-    formatted.append(String(repeating: options.indentChar, count: indentLevel))
-  }
-  
-  /// Closes open structures up to a specified limit
-  /// - Parameters:
-  ///   - indentLevel: The current indentation level (will be updated)
-  ///   - openedStructures: Array of currently open structure characters
-  ///   - expectedTypes: Set of expected next token types (will be updated)
-  ///   - options: Formatting options
-  ///   - formatted: The StringBuilder to append the formatted string
-  ///   - limit: Maximum number of structures to close (default is Int.max)
-  private static func closeOpenStructures(_ indentLevel: inout Int,
-                                          _ openedStructures: inout [Character],
-                                          _ expectedTypes: inout Set<ExpectedType>,
-                                          _ options: Options,
-                                          _ formatted: inout StringBuilder,
-                                          limit: Int = Int.max) {
-    // If indentLevel is 0 or there are no opened structures, we shouldn't close anything
-    if indentLevel == 0 || openedStructures.isEmpty {
-      return
-    }
-    
-    var closedCount = 0
-    while !openedStructures.isEmpty, indentLevel > 0, closedCount < limit {
-      let lastOpen = openedStructures.removeLast()
-      if lastOpen == ExpectedType.valueStringStart.char() {
-        processCloseString(&formatted)
-      } else {
-        let closingBracket: Character = lastOpen == ExpectedType.objectStart.char() ? ExpectedType.objectEnd.char() : ExpectedType.arrayEnd.char()
-        processCloseBracket(closingBracket, &indentLevel, options, &formatted)
-      }
-      closedCount += 1
-    }
-    
-    // After closing structures, we expect either the end of input, a comma, or more closing brackets
-    expectedTypes = openedStructures.isEmpty ? [.comma] : [.comma, .objectEnd, .arrayEnd]
-  }
-  
-  // MARK: - Byte-level Helper Functions
-  
-  /// Lookup table for fast whitespace detection (256 bytes, true for whitespace characters)
-  private static let whitespaceTable: [Bool] = {
-    var table = [Bool](repeating: false, count: 256)
-    table[0x20] = true // space
-    table[0x09] = true // tab
-    table[0x0A] = true // newline
-    table[0x0D] = true // carriage return
-    return table
-  }()
-  
-  /// Checks if a UTF-8 byte represents whitespace using lookup table
+
+  /// Returns `true` if `byte` is ASCII JSON whitespace (` `, `\t`, `\n`, `\r`).
   @inline(__always)
   private static func isWhitespace(_ byte: UInt8) -> Bool {
-    return whitespaceTable[Int(byte)]
+    return byte <= 0x20 && ((UInt64(1) &<< byte) & 0x0000_0001_0000_2600) != 0
   }
-  
-  /// Lookup table for fast digit detection
-  private static let digitTable: [Bool] = {
-    var table = [Bool](repeating: false, count: 256)
-    for i in 0x30...0x39 { // '0' to '9'
-      table[i] = true
-    }
-    return table
-  }()
-  
-  /// Checks if a UTF-8 byte represents a digit using lookup table
-  @inline(__always)
-  private static func isDigit(_ byte: UInt8) -> Bool {
-    return digitTable[Int(byte)]
-  }
-  
-  /// Peeks ahead to check if bytes match a specific sequence
-  private static func peekBytesMatch(_ bytes: [UInt8], from index: Int, match pattern: [UInt8]) -> Bool {
-    guard index + pattern.count <= bytes.count else { return false }
-    
-    for offset in 0..<pattern.count {
-      var byte = bytes[index + offset]
-      if byte >= 0x41 && byte <= 0x5A { // Convert uppercase ASCII to lowercase
-        byte &+= 0x20
-      }
-      if byte != pattern[offset] {
-        return false
-      }
-    }
-    return true
-  }
-  
-  /// Removes any trailing commas from the output buffer
-  private static func removeTrailingCommaBytes(_ buffer: inout ContiguousArray<UInt8>) {
-    if buffer.isEmpty {
-      return
-    }
 
-    // Find last non-whitespace byte
-    var lastNonWhitespaceIndex: Int?
-    for i in stride(from: buffer.count - 1, through: 0, by: -1) {
-      if !isWhitespace(buffer[i]) {
-        lastNonWhitespaceIndex = i
+  /// Returns `true` if `byte` can start a JSON number token (`'0'...'9'`, `'-'`, or `'.'`).
+  @inline(__always)
+  private static func isNumberStart(_ byte: UInt8) -> Bool {
+    return (byte &- 0x30) <= 9
+      || byte == 0x2D // '-'
+      || byte == 0x2E // '.'
+  }
+
+  /// Returns `true` if `byte` is part of a standard JSON number literal (`0-9`, `.`, `-`, `+`, `e`, `E`).
+  @inline(__always)
+  private static func isStandardNumberByte(_ byte: UInt8) -> Bool {
+    return isNumberStart(byte)
+      || byte == 0x2B // '+'
+      || (byte | 0x20) == 0x65 // 'e' / 'E'
+  }
+
+  /// Loads 16 bytes from `pointer` into a `SIMD16<UInt8>` without alignment assumptions.
+  @inline(__always)
+  private static func loadSIMD16(from pointer: UnsafePointer<UInt8>) -> SIMD16<UInt8> {
+    var chunk = SIMD16<UInt8>()
+    withUnsafeMutableBytes(of: &chunk) { dest in
+      dest.baseAddress?.copyMemory(from: pointer, byteCount: 16)
+    }
+    return chunk
+  }
+
+  /// Matches an ASCII case-insensitive JSON keyword literal (`true`, `false`, or `null`)
+  /// starting at `index`, given its already-loaded `firstByte`.
+  @inline(__always)
+  private static func matchLiteral(
+    base: UnsafePointer<UInt8>,
+    count: Int,
+    at index: Int,
+    firstByte: UInt8
+  ) -> JSONLiteral? {
+    switch firstByte | 0x20 {
+      case 0x74: // 't' -> "true"
+        guard index &+ 4 <= count,
+              (base[index &+ 1] | 0x20) == 0x72,
+              (base[index &+ 2] | 0x20) == 0x75,
+              (base[index &+ 3] | 0x20) == 0x65 else {
+          return nil
+        }
+        return .trueLiteral
+
+      case 0x66: // 'f' -> "false"
+        guard index &+ 5 <= count,
+              (base[index &+ 1] | 0x20) == 0x61,
+              (base[index &+ 2] | 0x20) == 0x6C,
+              (base[index &+ 3] | 0x20) == 0x73,
+              (base[index &+ 4] | 0x20) == 0x65 else {
+          return nil
+        }
+        return .falseLiteral
+
+      case 0x6E: // 'n' -> "null"
+        guard index &+ 4 <= count,
+              (base[index &+ 1] | 0x20) == 0x75,
+              (base[index &+ 2] | 0x20) == 0x6C,
+              (base[index &+ 3] | 0x20) == 0x6C else {
+          return nil
+        }
+        return .nullLiteral
+
+      default:
+        return nil
+    }
+  }
+
+  /// Returns `true` if `base[index...]` begins a recognizable JSON value token.
+  @inline(__always)
+  private static func startsJSONValue(
+    base: UnsafePointer<UInt8>,
+    count: Int,
+    at index: Int,
+    firstByte: UInt8
+  ) -> Bool {
+    if firstByte == 0x22 || firstByte == 0x7B || firstByte == 0x5B || isNumberStart(firstByte) {
+      return true
+    }
+    return matchLiteral(base: base, count: count, at: index, firstByte: firstByte) != nil
+  }
+
+  /// Scans a JSON string starting at the opening `"` at `startIndex`, appends the full
+  /// span in one contiguous copy, and auto-closes unterminated strings at EOF (preserving
+  /// an odd trailing backslash).
+  ///
+  /// - Returns: The byte index immediately following the closing `"`, or `count` at EOF.
+  @inline(__always)
+  private static func scanAndAppendString(
+    base: UnsafePointer<UInt8>,
+    count: Int,
+    startIndex: Int,
+    into outputBuffer: inout ByteBuffer
+  ) -> Int {
+    #if _endian(little)
+    let quoteVec = SIMD16<UInt8>(repeating: 0x22)
+    let backslashVec = SIMD16<UInt8>(repeating: 0x5C)
+    #endif
+    var index = startIndex &+ 1
+    var hasDanglingEscape = false
+
+    while index < count {
+      #if _endian(little)
+      while index &+ 16 <= count {
+        let chunk = loadSIMD16(from: base.advanced(by: index))
+        let special = (chunk .== quoteVec) .| (chunk .== backslashVec)
+        let lanes = unsafeBitCast(special, to: SIMD2<UInt64>.self)
+        let lo = lanes[0]
+        let hi = lanes[1]
+        if (lo | hi) == 0 {
+          index &+= 16
+          continue
+        }
+
+        index &+= lo != 0 ? (lo.trailingZeroBitCount &>> 3) : (8 &+ (hi.trailingZeroBitCount &>> 3))
         break
       }
-    }
-    
-    if let index = lastNonWhitespaceIndex, buffer[index] == 0x2C { // ','
-      buffer.remove(at: index)
-      
-      // Remove any trailing whitespace
-      while !buffer.isEmpty && isWhitespace(buffer.last!) {
-        buffer.removeLast()
+      if index >= count {
+        break
       }
+      #endif
+
+      let byte = base[index]
+      if byte == 0x22 { // '"'
+        outputBuffer.append(base.advanced(by: startIndex), count: (index &- startIndex) &+ 1)
+        return index &+ 1
+      }
+      if byte == 0x5C { // '\'
+        if index &+ 1 < count {
+          index &+= 2
+          continue
+        }
+        hasDanglingEscape = true
+        break
+      }
+      index &+= 1
+    }
+
+    // Unterminated string at EOF: escape a dangling backslash before closing the string.
+    outputBuffer.append(base.advanced(by: startIndex), count: count &- startIndex)
+    if hasDanglingEscape {
+      outputBuffer.append(0x5C) // '\'
+    }
+    outputBuffer.append(0x22) // '"'
+    return count
+  }
+
+  /// Scans a contiguous run of standard JSON number bytes starting at `startIndex` and
+  /// appends them in one copy.
+  @inline(__always)
+  private static func scanAndAppendNumber(
+    base: UnsafePointer<UInt8>,
+    count: Int,
+    startIndex: Int,
+    into outputBuffer: inout ByteBuffer
+  ) -> Int {
+    var index = startIndex &+ 1
+    while index < count, isStandardNumberByte(base[index]) {
+      index &+= 1
+    }
+    outputBuffer.append(base.advanced(by: startIndex), count: index &- startIndex)
+    return index
+  }
+
+  /// Handles opening a JSON object (`{`) or array (`[`), implicitly closing one prior
+  /// container and inserting a comma when a sibling container begins unexpectedly.
+  @inline(__always)
+  private static func openContainer<F: JSONFormatter>(
+    _ bracket: UInt8,
+    openedStructures: inout ContainerStack,
+    expectedTypes: inout ExpectedTokens,
+    valueWillStart: inout Bool,
+    formatter: F,
+    outputBuffer: inout ByteBuffer
+  ) {
+    if !openedStructures.isEmpty, !expectedTypes.contains(.containerStart) {
+      outputBuffer.removeTrailingComma()
+      closeTopContainer(&openedStructures, formatter, &outputBuffer)
+      processComma(openedStructures.count, formatter, &outputBuffer)
+    }
+
+    let isObject = bracket == 0x7B
+    openedStructures.push(isObject: isObject)
+    outputBuffer.append(bracket)
+    formatter.appendIndentation(level: openedStructures.count, to: &outputBuffer)
+
+    if isObject {
+      expectedTypes = .objectStart
+    }
+    else {
+      valueWillStart = true
+      expectedTypes = .arrayElement
     }
   }
-  
-  /// Processes an opening bracket or brace (byte version) with optimized batch append
+
+  /// Handles closing a JSON object (`}`) or array (`]`), closing a mismatched inner
+  /// container first if necessary.
   @inline(__always)
-  private static func processOpenBracketBytes(_ bracket: UInt8, _ indentLevel: inout Int, _ indentCache: IndentationCache, _ buffer: inout ContiguousArray<UInt8>) {
-    indentLevel += 1
-    buffer.append(bracket)
-    let indent = indentCache.getIndentation(level: indentLevel)
-    buffer.append(contentsOf: indent)
-  }
-  
-  /// Processes a closing bracket or brace (byte version)
-  private static func processCloseBracketBytes(_ bracket: UInt8, _ indentLevel: inout Int, _ indentCache: IndentationCache, _ buffer: inout ContiguousArray<UInt8>) {
-    indentLevel = max(0, indentLevel - 1)
-    buffer.append(contentsOf: indentCache.getIndentation(level: indentLevel))
-    buffer.append(bracket)
-  }
-  
-  /// Processes a comma (byte version)
-  private static func processCommaBytes(_ indentLevel: Int, _ indentCache: IndentationCache, _ buffer: inout ContiguousArray<UInt8>) {
-    buffer.append(0x2C) // ','
-    buffer.append(contentsOf: indentCache.getIndentation(level: indentLevel))
-  }
-  
-  /// Closes open structures up to a specified limit (byte version)
-  private static func closeOpenStructuresBytes(_ indentLevel: inout Int,
-                                               _ openedStructures: inout [UInt8],
-                                               _ expectedTypes: inout ExpectedTokens,
-                                               _ indentCache: IndentationCache,
-                                               _ buffer: inout ContiguousArray<UInt8>,
-                                               limit: Int = Int.max) {
-    // If indentLevel is 0 or there are no opened structures, we shouldn't close anything
-    if indentLevel == 0 || openedStructures.isEmpty {
+  private static func closeContainer<F: JSONFormatter>(
+    closingIsObject: Bool,
+    openedStructures: inout ContainerStack,
+    expectedTypes: inout ExpectedTokens,
+    formatter: F,
+    outputBuffer: inout ByteBuffer
+  ) {
+    let expectedToken: ExpectedTokens = closingIsObject ? .objectEnd : .arrayEnd
+    guard expectedTypes.contains(expectedToken) else {
       return
     }
-    
-    var closedCount = 0
-    while !openedStructures.isEmpty, indentLevel > 0, closedCount < limit {
-      let lastOpen = openedStructures.removeLast()
-      let closingBracket: UInt8 = lastOpen == 0x7B ? 0x7D : 0x5D // '{' -> '}', '[' -> ']'
-      processCloseBracketBytes(closingBracket, &indentLevel, indentCache, &buffer)
-      closedCount += 1
-    }
-    
-    // After closing structures, we expect either the end of input, a comma, or more closing brackets
-    expectedTypes = openedStructures.isEmpty ? [.comma] : [.comma, .objectEnd, .arrayEnd]
-  }
-}
 
-extension Set {
-  /// Checks if the set contains any element from the provided array.
-  func containsAny<S: Sequence>(of elements: S) -> Bool where S.Element == Element {
-    return elements.contains { self.contains($0) }
-  }
-}
+    outputBuffer.removeTrailingComma()
 
-extension String {
-  /// Peek ahead to see if the next characters match a specific word (supports `Int` or `String.Index`).
-  func peek(aheadFrom index: Int, match word: String) -> Bool {
-    // Validate the intIndex
-    guard index >= 0, index < self.count else { return false }
-    let stringIndex = self.index(self.startIndex, offsetBy: index)
-    return peek(aheadFrom: stringIndex, match: word)
-  }
-  
-  func peek(aheadFrom index: String.Index, match word: String) -> Bool {
-    let endIndex = self.index(index, offsetBy: word.count, limitedBy: self.endIndex) ?? self.endIndex
-    return self[index..<endIndex].lowercased() == word.lowercased()
-  }
-  
-  /// Peek ahead to check if the next characters form a number (supports `Int` index).
-  func peekNumber(aheadFrom intIndex: Int) -> Double? {
-    // Validate the intIndex
-    guard intIndex >= 0, intIndex < self.count else { return nil }
-    let stringIndex = self.index(self.startIndex, offsetBy: intIndex)
-    return peekNumber(aheadFrom: stringIndex)
-  }
-  
-  /// Peek ahead to check if the next characters form a number (supports `String.Index`).
-  func peekNumber(aheadFrom index: String.Index) -> Double? {
-    var currentIndex = index
-    var hasDigits = false
-    var isNegative = false
-    
-    // Check for a leading negative sign
-    if currentIndex < self.endIndex && self[currentIndex] == "-" {
-      isNegative = true
-      currentIndex = self.index(after: currentIndex)
+    if !openedStructures.isEmpty, openedStructures.lastIsObject != closingIsObject {
+      closeTopContainer(&openedStructures, formatter, &outputBuffer)
     }
-    
-    // Track the start of the number
-    let numberStart = currentIndex
-    var hasDecimalPoint = false
-    
-    // Loop through the string to check for valid number characters
-    while currentIndex < self.endIndex {
-      let char = self[currentIndex]
-      if char.isNumber {
-        hasDigits = true
-      } else if char == "." {
-        if hasDecimalPoint { // Multiple decimal points are invalid
+
+    if !openedStructures.isEmpty, openedStructures.lastIsObject == closingIsObject {
+      closeTopContainer(&openedStructures, formatter, &outputBuffer)
+    }
+
+    expectedTypes = .afterValue
+  }
+
+  /// Pops the innermost open container and appends its indented closing delimiter.
+  @inline(__always)
+  private static func closeTopContainer<F: JSONFormatter>(
+    _ openedStructures: inout ContainerStack,
+    _ formatter: F,
+    _ buffer: inout ByteBuffer
+  ) {
+    let lastWasObject = openedStructures.popIsObject()
+    let closingBracket: UInt8 = lastWasObject ? 0x7D : 0x5D // '{' -> '}', '[' -> ']'
+    formatter.appendIndentation(level: openedStructures.count, to: &buffer)
+    buffer.append(closingBracket)
+  }
+
+  /// Appends a comma followed by indentation for `indentLevel`.
+  @inline(__always)
+  private static func processComma<F: JSONFormatter>(
+    _ indentLevel: Int,
+    _ formatter: F,
+    _ buffer: inout ByteBuffer
+  ) {
+    buffer.append(0x2C) // ','
+    formatter.appendIndentation(level: indentLevel, to: &buffer)
+  }
+
+  /// Closes all remaining open structures in LIFO order.
+  @inline(__always)
+  private static func closeOpenStructures<F: JSONFormatter>(
+    _ openedStructures: inout ContainerStack,
+    _ formatter: F,
+    _ buffer: inout ByteBuffer
+  ) {
+    while !openedStructures.isEmpty {
+      closeTopContainer(&openedStructures, formatter, &buffer)
+    }
+  }
+
+  /// Validates that `bytes` is strictly valid RFC 3629 UTF-8 (matching `String(data:encoding:.utf8)`).
+  ///
+  /// Uses a 16-byte SIMD fast path to skip pure ASCII runs and stays in the scalar
+  /// multi-byte loop across consecutive non-ASCII code points.
+  private static func isValidUTF8(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
+    guard let base = bytes.baseAddress else {
+      return true
+    }
+
+    let count = bytes.count
+    var index = 0
+
+    while index < count {
+      // Fast-skip 16 ASCII bytes at a time when no high bit is set.
+      while index &+ 16 <= count {
+        let chunk = loadSIMD16(from: base.advanced(by: index))
+        let words = unsafeBitCast(chunk, to: SIMD2<UInt64>.self)
+        if ((words[0] | words[1]) & 0x8080_8080_8080_8080) != 0 {
           break
         }
-        hasDecimalPoint = true
-      } else {
-        break // Stop on invalid characters
+        index &+= 16
       }
-      currentIndex = self.index(after: currentIndex)
+
+      // Advance past leading ASCII bytes before any non-ASCII sequence.
+      while index < count, base[index] < 0x80 {
+        index &+= 1
+      }
+
+      // Decode consecutive non-ASCII code points without re-entering the 16-byte ASCII loop.
+      while index < count, base[index] >= 0x80 {
+        let b0 = base[index]
+        if b0 >= 0xC2 && b0 <= 0xDF {
+          // 2-byte sequence: C2..DF, 80..BF
+          guard index &+ 1 < count, (base[index &+ 1] & 0xC0) == 0x80 else {
+            return false
+          }
+          index &+= 2
+        }
+        else if b0 >= 0xE0 && b0 <= 0xEF {
+          // 3-byte sequence:
+          // E0: A0..BF, 80..BF (rejects overlongs)
+          // E1..EC, EE..EF: 80..BF, 80..BF
+          // ED: 80..9F, 80..BF (rejects UTF-16 surrogates U+D800..U+DFFF)
+          guard index &+ 2 < count else {
+            return false
+          }
+          let b1 = base[index &+ 1]
+          let b2 = base[index &+ 2]
+          guard (b2 & 0xC0) == 0x80 else {
+            return false
+          }
+          if b0 == 0xE0 {
+            guard b1 >= 0xA0 && b1 <= 0xBF else {
+              return false
+            }
+          }
+          else if b0 == 0xED {
+            guard b1 >= 0x80 && b1 <= 0x9F else {
+              return false
+            }
+          }
+          else {
+            guard (b1 & 0xC0) == 0x80 else {
+              return false
+            }
+          }
+          index &+= 3
+        }
+        else if b0 >= 0xF0 && b0 <= 0xF4 {
+          // 4-byte sequence:
+          // F0: 90..BF, 80..BF, 80..BF (rejects overlongs)
+          // F1..F3: 80..BF, 80..BF, 80..BF
+          // F4: 80..8F, 80..BF, 80..BF (rejects > U+10FFFF)
+          guard index &+ 3 < count else {
+            return false
+          }
+          let b1 = base[index &+ 1]
+          let b2 = base[index &+ 2]
+          let b3 = base[index &+ 3]
+          guard (b2 & 0xC0) == 0x80, (b3 & 0xC0) == 0x80 else {
+            return false
+          }
+          if b0 == 0xF0 {
+            guard b1 >= 0x90 && b1 <= 0xBF else {
+              return false
+            }
+          }
+          else if b0 == 0xF4 {
+            guard b1 >= 0x80 && b1 <= 0x8F else {
+              return false
+            }
+          }
+          else {
+            guard (b1 & 0xC0) == 0x80 else {
+              return false
+            }
+          }
+          index &+= 4
+        }
+        else {
+          return false
+        }
+      }
     }
-    
-    // If no digits were found, return nil
-    guard hasDigits else { return nil }
-    
-    // Extract the number substring and convert to Double
-    let numberSubstring = self[numberStart..<currentIndex]
-    if let number = Double(numberSubstring) {
-      return isNegative ? -number : number
-    }
-    
-    return nil
+
+    return true
   }
 }
